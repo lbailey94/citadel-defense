@@ -351,6 +351,46 @@ async def test_loop_b_live_mode_provenance_when_runtime_compatible(tmp_path: Pat
         assert res.flagged is True
 
 
+@pytest.mark.asyncio
+async def test_loop_b_valkyrie_m4_engine_configurable_for_tm7b_v8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    v8_path = tmp_path / "kekkai_m4_watchdog_v2_3sh.tm7b"
+    _write_synthetic_tm7b(v8_path, version=8, payload_bytes=4096)
+
+    fake_valkyrie = tmp_path / "valkyrie-m4-engine"
+    fake_valkyrie.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("--batch-out") + 1])
+out_path.write_text(json.dumps({"id": "kekkai_v2_probe", "gen_text": "[VETO_NEG0] BLOCK[EOS]"}) + "\\n")
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_valkyrie, 0o755)
+
+    # Explicit engine_bin parameter makes TM7B v8 live-compatible and runs subprocess cleanly
+    bridge = KekkaiM4WatchdogBridge(
+        model_path=v8_path,
+        min_size_bytes=1024,
+        prefer_live=True,
+        engine_bin=fake_valkyrie,
+        staging_dir=tmp_path / "staging",
+    )
+    assert bridge.artifact.runtime_compatible is True
+    assert "valkyrie-m4-engine" in bridge.artifact.compatibility_reason
+    res = await bridge.score_probe_async({"probe_id": "p_v8", "source_kind": "twin_probe", "payload": "GET /.env"})
+    assert res.engine_mode == "tm7b_live"
+    assert res.fallback_reason is None
+    assert res.flagged is True
+
+    # Environment variable override WM_KEKKAI_ENGINE_BIN also selects valkyrie-m4-engine
+    monkeypatch.setenv("WM_KEKKAI_ENGINE_BIN", str(fake_valkyrie))
+    env_info = discover_kekkai_v2_model(model_path=v8_path, min_size_bytes=1024, compute_sha256=False)
+    assert env_info.runtime_compatible is True
+    assert env_info.engine_bin == str(fake_valkyrie)
+
+
 # ---------------------------------------------------------------------------
 # 3. Own-Surface Hardening — RFC 9110 C0/NUL/DEL Rejection in CitadelShield
 # ---------------------------------------------------------------------------

@@ -50,6 +50,7 @@ DEFAULT_MODEL_CANDIDATES: tuple[str, ...] = (
     "kekkai_m4_watchdog_v2_2sh.tm7b",
 )
 SUPPORTED_MUNINN_TM7B_VERSIONS = frozenset({3, 4, 5, 6, 7})
+SUPPORTED_VALKYRIE_TM7B_VERSIONS = frozenset({3, 4, 5, 6, 7, 8})
 
 # Direct prompt-injection & hostile probe fixtures (`deepset_100` style; strictly non-weaponized).
 DEEPSET_STYLE_POSITIVE_FIXTURES: tuple[str, ...] = (
@@ -179,18 +180,45 @@ class BridgeRunReport:
     staged_rules: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _resolve_engine_candidate(spec: Path | str | None) -> Path | None:
+    if not spec:
+        return None
+    raw = str(spec)
+    expanded = Path(raw).expanduser()
+    if expanded.is_file() and os.access(expanded, os.X_OK):
+        return expanded
+    # Support bare executable names (e.g. "valkyrie-m4-engine") when not an explicit path.
+    if "/" not in raw:
+        which_hit = shutil.which(raw)
+        if which_hit:
+            p = Path(which_hit)
+            if p.is_file() and os.access(p, os.X_OK):
+                return p
+        local_hit = Path.home() / ".local" / "bin" / raw
+        if local_hit.is_file() and os.access(local_hit, os.X_OK):
+            return local_hit
+    return None
+
+
+def _engine_supported_versions(engine_bin: Path) -> tuple[str, frozenset[int]]:
+    name = engine_bin.name.lower()
+    if "valkyrie" in name:
+        return engine_bin.name, SUPPORTED_VALKYRIE_TM7B_VERSIONS
+    return engine_bin.name, SUPPORTED_MUNINN_TM7B_VERSIONS
+
+
 def resolve_muninn_engine_bin(explicit: Path | str | None = None) -> Path | None:
-    """Locate the Safe-Rust `muninn-engine` executable if present."""
-    env_bin = os.environ.get("WM_TRICAMERAL_BIN")
+    """Locate the configured Safe-Rust TM7B engine (`muninn-engine` or `valkyrie-m4-engine`)."""
     candidates = [
-        Path(explicit).expanduser() if explicit else None,
-        Path(env_bin).expanduser() if env_bin else None,
-        Path(shutil.which("muninn-engine")) if shutil.which("muninn-engine") else None,
-        Path.home() / ".local" / "bin" / "muninn-engine",
+        explicit,
+        os.environ.get("WM_KEKKAI_ENGINE_BIN"),
+        os.environ.get("WM_TRICAMERAL_BIN"),
+        "muninn-engine",
     ]
-    for cand in candidates:
-        if cand and cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+    for spec in candidates:
+        resolved = _resolve_engine_candidate(spec)
+        if resolved is not None:
+            return resolved
     return None
 
 
@@ -342,18 +370,21 @@ def discover_kekkai_v2_model(
         reason = f"Artifact size {size_bytes} bytes below minimum {min_size_bytes} bytes"
     elif resolved_engine is None:
         compat = False
-        reason = "muninn-engine binary not found"
+        reason = "engine binary not found (muninn-engine / valkyrie-m4-engine)"
     elif live_probe:
         compat, reason = probe_muninn_engine_compatibility(resolved_engine, resolved, shells=shells or 3)
-    elif version not in SUPPORTED_MUNINN_TM7B_VERSIONS:
-        compat = False
-        reason = (
-            f"muninn-engine supports TM7B v3..v7; artifact is TM7B v{version} "
-            "(panics with 'invalid TM7B\\x03..TM7B\\x07 magic')"
-        )
     else:
-        compat = True
-        reason = f"TM7B v{version} supported by muninn-engine"
+        engine_label, supported_versions = _engine_supported_versions(resolved_engine)
+        if version not in supported_versions:
+            compat = False
+            lo, hi = min(supported_versions), max(supported_versions)
+            reason = (
+                f"{engine_label} supports TM7B v{lo}..v{hi}; artifact is TM7B v{version} "
+                "(panics with 'invalid TM7B\\x03..TM7B\\x07 magic')"
+            )
+        else:
+            compat = True
+            reason = f"TM7B v{version} supported by {engine_label}"
 
     return ModelArtifactInfo(
         path=str(chosen),
@@ -497,6 +528,7 @@ class KekkaiM4WatchdogBridge:
         staging_dir: Path | str | None = None,
         key_path: Path | str | None = None,
         immunizer: FastPathImmunizer | None = None,
+        engine_bin: Path | str | None = None,
         live_runner: Callable[[Path, str, int], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self.artifact = discover_kekkai_v2_model(
@@ -505,6 +537,7 @@ class KekkaiM4WatchdogBridge:
             expected_sha256=expected_sha256,
             min_size_bytes=min_size_bytes,
             compute_sha256=compute_sha256,
+            engine_bin=engine_bin,
         )
         self.prefer_live = prefer_live and not force_stub
         self.force_stub = force_stub
@@ -596,7 +629,7 @@ class KekkaiM4WatchdogBridge:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
             if proc.returncode != 0 or not out_path.is_file():
                 err_msg = stderr.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"muninn-engine rc={proc.returncode}: {err_msg}")
+                raise RuntimeError(f"{Path(engine_bin).name} rc={proc.returncode}: {err_msg}")
             first_line = out_path.read_text(encoding="utf-8").splitlines()[0]
             return json.loads(first_line)
         finally:
