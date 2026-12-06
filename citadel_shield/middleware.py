@@ -39,6 +39,25 @@ DEFAULT_DECOY_PATHS = {
     "/api/v1/namespaces", "/v1.24/containers/json", "/aws/credentials"
 }
 MAX_POW_HEADER_BYTES = 4096
+ADMISSION_HEADER_NAMES = frozenset({
+    b"x-citadel-pow-solution",
+    b"x-citadel-admission",
+    b"x-citadel-token",
+    b"x-citadel-spa",
+    b"authorization",
+    b"proxy-authorization",
+})
+
+
+def _has_rfc9110_ctl_or_del(raw: bytes) -> bool:
+    """Return True if raw contains NUL (0x00), C0 controls (0x00-0x1F), or DEL (0x7F)."""
+    return any(b <= 0x1F or b == 0x7F for b in raw)
+
+
+def _is_admission_header(name: bytes) -> bool:
+    """Return True if header name is X-Citadel-PoW-Solution or another admission header."""
+    low = name.lower()
+    return low in ADMISSION_HEADER_NAMES or low.startswith(b"x-citadel-")
 
 
 class CitadelShieldMiddleware:
@@ -87,6 +106,23 @@ class CitadelShieldMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        # 0. RFC 9110 header hygiene: reject NUL, C0 controls (0x00-0x1F), and DEL (0x7F)
+        #    in X-Citadel-PoW-Solution and admission headers before any parsing or routing.
+        for raw_name, raw_value in scope.get("headers", []):
+            name_bytes = bytes(raw_name) if isinstance(raw_name, (bytes, bytearray)) else str(raw_name).encode("latin-1", errors="ignore")
+            val_bytes = bytes(raw_value) if isinstance(raw_value, (bytes, bytearray)) else str(raw_value).encode("latin-1", errors="ignore")
+            if _is_admission_header(name_bytes) and (_has_rfc9110_ctl_or_del(name_bytes) or _has_rfc9110_ctl_or_del(val_bytes)):
+                self.admission_counts["invalid_header_control_chars"] = (
+                    self.admission_counts.get("invalid_header_control_chars", 0) + 1
+                )
+                await self._send_response(
+                    send,
+                    400,
+                    b"application/json",
+                    b'{"error":"Invalid control character in admission header","reason":"invalid_header_control_chars"}',
+                )
+                return
 
         path = scope.get("path", "")
 
