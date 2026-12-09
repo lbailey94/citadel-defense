@@ -14,12 +14,14 @@ Usage:
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import pathlib
 import sys
-from typing import Callable
+from typing import Callable, Iterable
+from urllib.parse import urlparse
 
 # Ensure local imports resolve
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "defense"))
@@ -60,6 +62,115 @@ def _is_admission_header(name: bytes) -> bool:
     return low in ADMISSION_HEADER_NAMES or low.startswith(b"x-citadel-")
 
 
+def validate_host_header(
+    host_header: str | None,
+    allowed_hosts: Iterable[str] | None = None,
+) -> tuple[bool, str]:
+    """Validate an HTTP Host header against RFC 9110 syntax and an optional allowlist."""
+    if host_header is None or not str(host_header).strip():
+        return False, "missing_host_header"
+    raw = str(host_header).strip()
+    if any(ord(ch) <= 0x1F or ord(ch) == 0x7F or ch.isspace() for ch in raw):
+        return False, "invalid_host_header"
+    if "@" in raw or "/" in raw or "\\" in raw or "?" in raw or "#" in raw:
+        return False, "invalid_host_header"
+    # Validate host[:port] syntax including bracketed IPv6
+    if raw.startswith("["):
+        end_br = raw.find("]")
+        if end_br <= 1:
+            return False, "invalid_host_header"
+        host_part = raw[1:end_br]
+        rest = raw[end_br + 1 :]
+        try:
+            ipaddress.ip_address(host_part.split("%", 1)[0])
+        except ValueError:
+            return False, "invalid_host_header"
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False, "invalid_host_header"
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return False, "invalid_host_header"
+    else:
+        if raw.count(":") > 1:
+            return False, "invalid_host_header"
+        if ":" in raw:
+            host_part, port_str = raw.split(":", 1)
+            if not host_part or not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+                return False, "invalid_host_header"
+    if allowed_hosts is not None:
+        allowed_norm = {str(h).strip().lower() for h in allowed_hosts if str(h).strip()}
+        if raw.lower() not in allowed_norm:
+            return False, "host_not_allowed"
+    return True, "ok"
+
+
+def _is_non_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_non_global_ip(addr.ipv4_mapped)
+        # Check IPv4-compatible IPv6 (::w.x.y.z)
+        if addr.packed[:12] == b"\x00" * 12 and int(addr) > 1:
+            v4 = ipaddress.IPv4Address(addr.packed[12:])
+            return _is_non_global_ip(v4)
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        or not addr.is_global
+    )
+
+
+def validate_ssrf_url(url: str) -> tuple[bool, str]:
+    """Fail-closed URL validation blocking non-http(s), loopback, link-local, and IPv6-mapped SSRF."""
+    raw = str(url or "").strip()
+    if not raw or any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in raw):
+        return False, "invalid_url"
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, "disallowed_scheme"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "userinfo_not_allowed"
+    hostname = parsed.hostname
+    if not hostname:
+        return False, "missing_hostname"
+    low_host = hostname.lower().rstrip(".")
+    if low_host in ("localhost", "ip6-localhost", "ip6-loopback") or low_host.endswith(".localhost"):
+        return False, "blocked_non_global_ip"
+    host_no_zone = low_host.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(host_no_zone)
+        if _is_non_global_ip(addr):
+            return False, "blocked_non_global_ip"
+        return True, "ok"
+    except ValueError:
+        pass
+    # Catch integer / hex / octal IPv4 encodings (e.g., 2130706433, 0x7f000001, 0177.0.0.1)
+    if low_host.startswith("0x") or low_host.isdigit():
+        try:
+            int_val = int(low_host, 0)
+            if 0 <= int_val <= 0xFFFFFFFF:
+                v4 = ipaddress.IPv4Address(int_val)
+                if _is_non_global_ip(v4):
+                    return False, "blocked_non_global_ip"
+        except ValueError:
+            pass
+    parts = low_host.split(".")
+    if len(parts) == 4 and all(p.startswith("0") and len(p) > 1 and all(c in "01234567" for c in p) or p.isdigit() for p in parts):
+        try:
+            octets = [int(p, 8) if (p.startswith("0") and len(p) > 1) else int(p, 10) for p in parts]
+            if all(0 <= o <= 255 for o in octets):
+                v4 = ipaddress.IPv4Address(bytes(octets))
+                if _is_non_global_ip(v4):
+                    return False, "blocked_non_global_ip"
+        except ValueError:
+            pass
+    return True, "ok"
+
+
 class CitadelShieldMiddleware:
     """Drop-in ASGI middleware providing automated deception and client puzzles."""
 
@@ -74,6 +185,7 @@ class CitadelShieldMiddleware:
         protected_prefixes: tuple[str, ...] = ("/api/heavy",),
         pow_gate: vpg.PoWGate | None = None,
         pow_replay_db_path: pathlib.Path | str | None = None,
+        allowed_hosts: Iterable[str] | None = None,
     ):
         self.app = app
         self.enable_deception = enable_deception
@@ -88,6 +200,7 @@ class CitadelShieldMiddleware:
         self.decoy_paths = decoy_paths or DEFAULT_DECOY_PATHS
         self.state_dir = state_dir or pathlib.Path(os.environ.get("VIOLET_STATE_DIR", "/tmp/citadel"))
         self.pow_replay_db_path = pow_replay_db_path
+        self.allowed_hosts = tuple(allowed_hosts) if allowed_hosts is not None else None
 
         self.twin = None
         self.pow_gate = None
@@ -128,6 +241,26 @@ class CitadelShieldMiddleware:
                     400,
                     b"application/json",
                     b'{"error":"Invalid control character in admission header","reason":"invalid_header_control_chars"}',
+                )
+                return
+
+        if self.allowed_hosts is not None:
+            host_vals = [
+                (bytes(v) if isinstance(v, (bytes, bytearray)) else str(v).encode("latin-1", errors="ignore")).decode("latin-1", errors="ignore")
+                for n, v in scope.get("headers", [])
+                if (bytes(n) if isinstance(n, (bytes, bytearray)) else str(n).encode("latin-1", errors="ignore")).lower() == b"host"
+            ]
+            host_ok, host_reason = validate_host_header(
+                host_vals[0] if len(host_vals) == 1 else (None if not host_vals else "\n"),
+                allowed_hosts=self.allowed_hosts,
+            )
+            if not host_ok:
+                self.admission_counts[host_reason] = self.admission_counts.get(host_reason, 0) + 1
+                await self._send_response(
+                    send,
+                    421,
+                    b"application/json",
+                    json.dumps({"error": "Invalid or disallowed Host header", "reason": host_reason}).encode("utf-8"),
                 )
                 return
 

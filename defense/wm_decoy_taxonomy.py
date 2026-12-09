@@ -24,6 +24,10 @@ _PATH_PREFIX_CLASSES = (
     ("cms_php", ("/wp-admin", "/wp-login", "/wp-content", "/xmlrpc.php", "/phpmyadmin")),
     ("llm_api_probe", ("/v1/models", "/v1/chat/", "/v1/completions", "/v1/messages",
                        "/v1/embeddings", "/v1/responses")),
+    ("ai_inference_probe", ("/score", "/rerank", "/tokenize",
+                            "/v1/score", "/v1/rerank", "/v1/tokenize")),
+    ("auth_session_probe", ("/api/auth/", "/api/auth")),
+    ("framework_ssr_probe", ("/__data.json", "/_app/", "/_workflow/")),
 )
 
 CANARY_REPLAY = "canary_replay"          # conclusive on its own
@@ -50,9 +54,28 @@ def classify_web_path(path: str) -> str | None:
     for cls, prefixes in _PATH_PREFIX_CLASSES:
         if p.startswith(prefixes):
             return cls
+    if p.endswith("/__data.json"):
+        return "framework_ssr_probe"
     if ".php" in p:
         return "cms_php"
     return None
+
+
+def should_promote_flytrap(
+    touched_classes: set[str] | list[str] | tuple[str, ...],
+    *,
+    canary_replayed: bool = False,
+    scanner_burst: bool = False,
+) -> tuple[bool, str | None]:
+    """Evaluate Flytrap promotion: 1-touch CANARY_REPLAY, scanner burst, or 2+ distinct classes."""
+    classes = {c for c in touched_classes if c}
+    if canary_replayed or CANARY_REPLAY in classes:
+        return True, CANARY_REPLAY
+    if scanner_burst or SSH_SCANNER_BURST in classes:
+        return True, "sequential_scanner_burst"
+    if len(classes) >= 2:
+        return True, "distinct_decoy_classes"
+    return False, None
 
 
 def classify_cowrie_event(eventid: str) -> str | None:

@@ -47,9 +47,13 @@ class FastPathImmunizer:
     def synthesize_rule(self, probe_sample: str, rule_type: str = "caddy") -> dict:
         """Synthesize a deterministic blocking rule from an attack probe sample."""
         # Sanitize and extract core malicious token/path
-        cleaned = probe_sample.strip().split()[0] if " " in probe_sample else probe_sample
-        path_match = re.search(r"(/[a-zA-Z0-9_\-\.\/]+)", cleaned)
-        target_path = path_match.group(1) if path_match else cleaned
+        raw_sample = probe_sample.strip()
+        path_match = re.search(r"(/[a-zA-Z0-9_\-\.\/]+)", raw_sample)
+        if path_match:
+            target_path = path_match.group(1)
+        else:
+            cleaned = raw_sample.split()[0] if " " in raw_sample else raw_sample
+            target_path = cleaned
         target_path = target_path.split("?")[0]  # strip query params for base path match
 
         rule_id = f"rule_{abs(hash(target_path)) % 1000000:06d}"

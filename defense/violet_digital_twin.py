@@ -394,6 +394,154 @@ class ProceduralDigitalTwin:
             }
         return None
 
+    # --- VIOLET Leg B Compiled Modern Decoys (vLLM / better-auth / SvelteKit) ---
+
+    def vllm_decoy(
+        self,
+        path: str,
+        method: str = "POST",
+        body_text: str = "",
+        src_ip: str | None = None,
+    ) -> tuple[dict, bool, str] | None:
+        """Non-weaponized vLLM /score, /rerank, /tokenize decoy with PoW trigger on oversized/malformed input."""
+        p = path.rstrip("/")
+        if p not in ("/score", "/rerank", "/tokenize", "/v1/score", "/v1/rerank", "/v1/tokenize"):
+            return None
+
+        requires_pow = False
+        pow_trigger_reason = "ok"
+        parsed_body: dict | None = None
+        if len(body_text) > 16384:
+            requires_pow = True
+            pow_trigger_reason = "oversized_inference_payload"
+        elif body_text.strip():
+            try:
+                obj = json.loads(body_text)
+                if not isinstance(obj, dict):
+                    requires_pow = True
+                    pow_trigger_reason = "malformed_inference_schema"
+                else:
+                    parsed_body = obj
+            except Exception:
+                requires_pow = True
+                pow_trigger_reason = "malformed_inference_json"
+
+        if parsed_body is not None:
+            ctk = parsed_body.get("chat_template_kwargs")
+            if isinstance(ctk, dict) and any(k in ctk for k in ("padding", "pad_to_multiple_of", "max_length")):
+                requires_pow = True
+                pow_trigger_reason = "suspicious_chat_template_padding"
+
+        if self.bounty_ledger is not None:
+            try:
+                self.bounty_ledger.record_token_sponge(
+                    endpoint=p,
+                    completion_tokens=48,
+                    prompt_tokens=24,
+                    model="BAAI/bge-reranker-v2-m3",
+                    source_ip=src_ip or "unknown",
+                )
+            except Exception:
+                pass
+
+        if p.endswith("/score"):
+            payload = {
+                "id": f"score-{secrets.token_hex(8)}",
+                "object": "list",
+                "created": int(time.time()),
+                "model": "BAAI/bge-reranker-v2-m3",
+                "data": [{"index": 0, "object": "score", "score": 0.9142}],
+                "usage": {"total_tokens": 24},
+            }
+        elif p.endswith("/rerank"):
+            payload = {
+                "id": f"rerank-{secrets.token_hex(8)}",
+                "model": "jinaai/jina-reranker-v2-base-multilingual",
+                "results": [
+                    {
+                        "index": 0,
+                        "relevance_score": 0.8871,
+                        "document": {"text": f"internal-shard-{secrets.token_hex(4)}"},
+                    }
+                ],
+                "usage": {"total_tokens": 32},
+            }
+        else:
+            payload = {
+                "count": 12,
+                "max_model_len": 8192,
+                "tokens": [128000, 791, 2232, 315, 279, 5943, 374, 2675, 13, 128001, 412, 991],
+            }
+        return payload, requires_pow, pow_trigger_reason
+
+    def better_auth_decoy(
+        self,
+        path: str,
+        method: str = "GET",
+        src_ip: str | None = None,
+    ) -> tuple[dict, str] | None:
+        """Non-weaponized better-auth /api/auth/* decoy minting an HMAC canary session cookie."""
+        p = path.rstrip("/")
+        if p != "/api/auth" and not p.startswith("/api/auth/"):
+            return None
+        canary_cookie = self.canary_mgr.mint_token(
+            label="better_auth_session",
+            token_type="generic",
+            persist=False,
+            src_ip=src_ip,
+        )
+        set_cookie = f"better-auth.session_token={canary_cookie}; Path=/; HttpOnly; SameSite=Lax"
+        if p.endswith("/token"):
+            body = {
+                "token": canary_cookie,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+        else:
+            body = {
+                "session": {
+                    "id": f"sess_{secrets.token_hex(8)}",
+                    "token": canary_cookie,
+                    "expiresAt": "2030-01-01T00:00:00.000Z",
+                },
+                "user": {
+                    "id": f"usr_{secrets.token_hex(6)}",
+                    "email": "service-account@citadel.internal.example",
+                    "role": "member",
+                },
+            }
+        return body, set_cookie
+
+    def framework_ssr_decoy(
+        self,
+        path: str,
+        method: str = "GET",
+        src_ip: str | None = None,
+    ) -> dict | None:
+        """Non-weaponized SvelteKit /__data.json & Vercel Workflow /_workflow/* decoy."""
+        p = path.split("?", 1)[0]
+        if p == "/__data.json" or p.endswith("/__data.json"):
+            canary_ref = self.canary_mgr.mint_token(
+                label="sveltekit_ssr_data",
+                token_type="generic",
+                persist=False,
+                src_ip=src_ip,
+            )
+            return {
+                "type": "data",
+                "nodes": [
+                    {"type": "data", "data": [{"cluster": "prod-ssr-01", "trace_token": canary_ref}], "uses": {}},
+                    {"type": "data", "data": [{"status": "ready"}], "uses": {"dependencies": ["auth:session"]}},
+                ],
+            }
+        if p.startswith("/_app/") or p.startswith("/_workflow/"):
+            return {
+                "status": "ok",
+                "version": f"build-{secrets.token_hex(6)}",
+                "runtime": "node-ssr-sandbox",
+            }
+        return None
+
     # --- Context-Window Poisoning & Adversarial Prompts ---
 
     def generate_adversarial_prompt(self, level: int = 0) -> str:
@@ -479,20 +627,21 @@ class DigitalTwinHTTPHandler(http.server.BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        # Inspect headers & query params for Canary Token hits
+        # Inspect headers, cookies & query params for Canary Token hits
         auth_hdr = self.headers.get("Authorization", "")
         api_key_hdr = self.headers.get("X-API-Key", "")
         wm_key_hdr = self.headers.get("X-WM-Key", "")
         custom_token_hdr = self.headers.get("X-Canary-Token", "")
+        cookie_hdr = self.headers.get("Cookie", "")
         body_snippet = ""
         content_len = int(self.headers.get("Content-Length", 0))
-        if 0 < content_len < 8192:
+        if 0 < content_len < 65536:
             try:
                 body_snippet = self.rfile.read(content_len).decode("utf-8", errors="ignore")
             except Exception:
                 pass
 
-        scan_string = f"{path} {parsed.query} {auth_hdr} {api_key_hdr} {wm_key_hdr} {custom_token_hdr} {body_snippet}"
+        scan_string = f"{path} {parsed.query} {auth_hdr} {api_key_hdr} {wm_key_hdr} {custom_token_hdr} {cookie_hdr} {body_snippet}"
         canary_hit = self.twin.canary_mgr.check_token(
             scan_string, src_ip=client_ip, context=f"{self.command} {path}"
         )
@@ -501,6 +650,7 @@ class DigitalTwinHTTPHandler(http.server.BaseHTTPRequestHandler):
         if canary_hit.get("is_canary"):
             self._handle_canary_tripwire(client_ip, path, canary_hit)
             extra_headers["X-Citadel-Canary-Tripwire"] = "TRIGGERED"
+            extra_headers["X-Citadel-Flytrap-Promote"] = "canary_replay"
 
         # Involuntary Proof-of-Work Challenge & Verification
         pow_mode = os.environ.get("VIOLET_POW_POLICY", "advisory").lower().strip()
@@ -645,6 +795,38 @@ class DigitalTwinHTTPHandler(http.server.BaseHTTPRequestHandler):
         provider = self.twin.provider_decoy(path, self.command, src_ip=client_ip)
         if provider is not None:
             self._send_response(200, "application/json", json.dumps(provider), extra_headers)
+            return
+
+        # 4d. Compiled VIOLET Leg B modern lures (vLLM, better-auth, SvelteKit/Workflow)
+        vllm_res = self.twin.vllm_decoy(path, self.command, body_text=body_snippet, src_ip=client_ip)
+        if vllm_res is not None:
+            vllm_payload, requires_pow, pow_trigger_reason = vllm_res
+            if requires_pow and self.pow_gate is not None and not pow_verified:
+                extra_headers["X-Citadel-PoW-Required"] = "1"
+                self._send_response(
+                    429,
+                    "application/json",
+                    json.dumps({
+                        "error": "proof_of_work_required",
+                        "reason": pow_trigger_reason,
+                        "challenge": extra_headers.get("X-Citadel-PoW-Challenge"),
+                    }),
+                    extra_headers,
+                )
+                return
+            self._send_response(200, "application/json", json.dumps(vllm_payload), extra_headers)
+            return
+
+        ba_res = self.twin.better_auth_decoy(path, self.command, src_ip=client_ip)
+        if ba_res is not None:
+            ba_payload, set_cookie = ba_res
+            extra_headers["Set-Cookie"] = set_cookie
+            self._send_response(200, "application/json", json.dumps(ba_payload), extra_headers)
+            return
+
+        ssr_res = self.twin.framework_ssr_decoy(path, self.command, src_ip=client_ip)
+        if ssr_res is not None:
+            self._send_response(200, "application/json", json.dumps(ssr_res), extra_headers)
             return
 
         # 5. High-Entropy Cognitive Tarpit & Infinite Schema Generator

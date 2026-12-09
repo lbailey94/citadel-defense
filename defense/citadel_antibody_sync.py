@@ -38,7 +38,23 @@ SANITIZED_PROBE_SCHEMA = "wm.citadel-sanitized-probe/1.0"
 
 _IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b")
 _IPV6_RE = re.compile(
-    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])"
+    r"(?<![0-9A-Fa-f:])"
+    r"(?:"
+    r"(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+    r"|:(?::[0-9A-Fa-f]{1,4}){1,7}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
+    r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
+    r"|::(?:[Ff]{4}(?::0{1,4})?:)?\[?REDACTED_IP\]?"
+    r"|::1"
+    r"|::"
+    r")"
+    r"(?:%[0-9A-Za-z._-]+)?"
+    r"(?![0-9A-Fa-f:])"
 )
 _HOME_PATH_RE = re.compile(
     r"(?:/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/root(?=/|\b)|C:\\Users\\[A-Za-z0-9._-]+)",
@@ -326,6 +342,32 @@ def _normalize_source_kind(raw_record: dict[str, Any]) -> str:
     return explicit or "twin_probe"
 
 
+def u64_digest(namespace: str, raw: str) -> int:
+    h = hashlib.blake2b(f"{namespace}:{raw}".encode("utf-8", errors="replace"), digest_size=8).digest()
+    return int.from_bytes(h, "big", signed=False)
+
+
+_URI_FROM_HTTP_RE = re.compile(
+    r"(?:^|\b)(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(/[^\s?#]*)",
+    re.IGNORECASE,
+)
+
+
+def _extract_uri_path(raw_record: dict[str, Any], scrubbed_payload: str) -> str | None:
+    """Extract and scrub a normalized URI path from raw_record or an HTTP request line."""
+    raw_uri = raw_record.get("uri") or raw_record.get("path")
+    if raw_uri:
+        cleaned_uri = scrub_probe_text(str(raw_uri)).split("?", 1)[0].split("#", 1)[0].strip()
+        if cleaned_uri.startswith("/"):
+            return cleaned_uri
+    if scrubbed_payload.startswith("/"):
+        return scrubbed_payload.split("?", 1)[0].split("#", 1)[0].split()[0]
+    m = _URI_FROM_HTTP_RE.search(scrubbed_payload)
+    if m:
+        return m.group(1)
+    return None
+
+
 def sanitize_probe_record(raw_record: dict[str, Any]) -> dict[str, Any] | None:
     """Convert a raw Cowrie/gateway/twin/sinkhole/tarpit event into a scrubbed probe record."""
     if not isinstance(raw_record, dict):
@@ -341,7 +383,8 @@ def sanitize_probe_record(raw_record: dict[str, Any]) -> dict[str, Any] | None:
     )
     if not raw_payload and raw_record.get("note"):
         raw_payload = f"{raw_record.get('note')}:{raw_record.get('uah') or ''}"
-    payload = scrub_probe_text(str(raw_payload or ""))
+    raw_payload_str = str(raw_payload or "")
+    payload = scrub_probe_text(raw_payload_str)
     if not payload:
         return None
 
@@ -355,8 +398,11 @@ def sanitize_probe_record(raw_record: dict[str, Any]) -> dict[str, Any] | None:
         if val is not None and str(val).strip():
             meta[k] = scrub_probe_text(str(val))
 
-    decoy_class = _classify_web_path(payload) if (_classify_web_path and payload.startswith("/")) else None
+    uri_path = _extract_uri_path(raw_record, payload)
+    decoy_class = _classify_web_path(uri_path) if (_classify_web_path and uri_path) else None
     probe_id = hashlib.sha256(f"{source_kind}:{payload}".encode("utf-8")).hexdigest()[:16]
+    payload_sha256 = hashlib.sha256(raw_payload_str.strip().encode("utf-8")).hexdigest()
+    payload_u64 = u64_digest(source_kind, payload)
     observed_at = raw_record.get("observed_at") or raw_record.get("timestamp") or raw_record.get("ts")
 
     return {
@@ -364,6 +410,9 @@ def sanitize_probe_record(raw_record: dict[str, Any]) -> dict[str, Any] | None:
         "probe_id": probe_id,
         "source_kind": source_kind,
         "payload": payload,
+        "uri_path": uri_path,
+        "payload_sha256": payload_sha256,
+        "payload_u64": payload_u64,
         "decoy_class": decoy_class,
         "source_ip_hash": source_ip_hash,
         "observed_at": scrub_probe_text(str(observed_at)) if observed_at else None,
@@ -437,6 +486,23 @@ def build_antibody_bundle(data: dict, elapsed_ms: float) -> dict:
         "quantum_security_margin_bits": None,
         "security_evaluation": "not_established",
     }
+    probe_records = data.get("probe_records") or []
+    payload_hashes: list[str] = []
+    uri_paths: list[str] = []
+    seen_hashes: set[str] = set()
+    seen_uris: set[str] = set()
+    for raw in probe_records:
+        san = sanitize_probe_record(raw)
+        if not san:
+            continue
+        ph = san.get("payload_sha256")
+        if ph and ph not in seen_hashes:
+            seen_hashes.add(ph)
+            payload_hashes.append(ph)
+        up = san.get("uri_path")
+        if up and up not in seen_uris:
+            seen_uris.add(up)
+            uri_paths.append(up)
     return {
         "schema": "wm.citadel-antibody-sync/1.0",
         "synced_at": datetime.now(timezone.utc).isoformat(),
@@ -447,6 +513,8 @@ def build_antibody_bundle(data: dict, elapsed_ms: float) -> dict:
         "dual_digest_commitment": commitment,
         "grover_dual_commitment": commitment,
         "antibody_digests_u64": data["antibody_digests_u64"],
+        "payload_hashes": payload_hashes,
+        "observed_uri_paths": uri_paths,
     }
 
 
