@@ -443,11 +443,13 @@ def score_radar_targets(radar_report: dict[str, Any], ttp_signal: dict[str, Any]
         demand_mult = max(tag_mults) if tag_mults else 0.0
         priority_score = round(base_ev * (1.0 + demand_mult), 2)
 
+        status_tier = 0 if status == "ALERT" else (1 if status == "VARIANT_TRIGGER" else 2)
         ranked.append({
             "slug": filt_row.get("slug"),
             "repo": filt_row.get("repo"),
             "status_raw": raw_row.get("status"),
             "status_filtered": status,
+            "status_tier": status_tier,
             "max_bounty_usd": bounty,
             "matched_surface_tags": list(tags),
             "base_ev": round(base_ev, 2),
@@ -455,7 +457,7 @@ def score_radar_targets(radar_report: dict[str, Any], ttp_signal: dict[str, Any]
             "priority_score": priority_score,
         })
 
-    ranked.sort(key=lambda item: (-item["priority_score"], item["slug"] or ""))
+    ranked.sort(key=lambda item: (item["status_tier"], -item["priority_score"], item["slug"] or ""))
 
     noise_removed_files = (raw_changed_total - filtered_changed_total) + (
         raw_vt_files_total - filtered_vt_files_total

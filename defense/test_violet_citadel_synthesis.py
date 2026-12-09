@@ -176,6 +176,9 @@ def test_benches_1_2_3_against_synced_vps_data():
     assert b2["targets_checked"] == 24
     assert b2["ablation"]["total_noise_paths_removed"] > 0
     assert "paradigmxyz-reth" in b2["ablation"]["suppressed_noise_trigger_targets"]
+    ranked_slugs = [r["slug"] for r in b2["ranked_active_targets"]]
+    assert ranked_slugs[0] == "vllm-project-vllm"
+    assert ranked_slugs.index("better-auth-better-auth") < ranked_slugs.index("paradigmxyz-reth")
 
     b3 = bench.run_bench_3_lures_flytrap_pow(SYNC_DIR)
     assert b3["decoy_false_positives"] == 0
