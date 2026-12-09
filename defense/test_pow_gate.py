@@ -1,6 +1,7 @@
 """Unit tests for violet_pow_gate.py."""
 import os
 import hashlib
+import tempfile
 import threading
 import time
 import unittest
@@ -189,6 +190,132 @@ class TestPoWGate(unittest.TestCase):
             with self.subTest(nonce=repr(nonce)):
                 self.assertEqual(self.gate.verify_solution(challenge, nonce, self.client_ip), (False, "malformed_nonce"))
         self.assertEqual(self.gate.verify_solution([], "n", self.client_ip), (False, "malformed_challenge"))
+
+    def test_sqlite_replay_persists_across_gate_restart(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "nested" / "pow_replay.sqlite"
+            secret = b"shared-pow-secret-key-32bytes-!!"
+            ledger1 = MagicMock()
+            gate1 = pow_gate.PoWGate(secret=secret, bounty_ledger=ledger1, replay_db_path=db_path)
+            try:
+                mode = gate1._db_conn.execute("PRAGMA journal_mode").fetchone()[0]
+                self.assertEqual(mode.lower(), "wal")
+                chal = gate1.generate_challenge(self.client_ip, difficulty=2)
+                nonce, _, _ = pow_gate.PoWGate.solve(chal)
+                self.assertIsNotNone(nonce)
+                self.assertEqual(
+                    gate1.verify_solution(chal, nonce, self.client_ip, check_replay=True),
+                    (True, "verified"),
+                )
+                self.assertEqual(ledger1.record_pow_tax.call_count, 1)
+            finally:
+                gate1.close()
+
+            ledger2 = MagicMock()
+            gate2 = pow_gate.PoWGate(secret=secret, bounty_ledger=ledger2, replay_db_path=db_path)
+            try:
+                # Replayed solution rejected after restart
+                self.assertEqual(
+                    gate2.verify_solution(chal, nonce, self.client_ip, check_replay=True),
+                    (False, "challenge_already_consumed"),
+                )
+                self.assertEqual(ledger2.record_pow_tax.call_count, 0)
+
+                # check_replay=False still admits mathematically valid solution without double-crediting tax
+                self.assertEqual(
+                    gate2.verify_solution(chal, nonce, self.client_ip, check_replay=False),
+                    (True, "verified"),
+                )
+                self.assertEqual(ledger2.record_pow_tax.call_count, 0)
+            finally:
+                gate2.close()
+
+    def test_sqlite_concurrent_multi_instance_redemption(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_replay.sqlite"
+            secret = b"concurrent-pow-secret-32bytes!!!"
+            seed_gate = pow_gate.PoWGate(secret=secret, replay_db_path=db_path)
+            try:
+                challenge = seed_gate.generate_challenge(self.client_ip, difficulty=1)
+                nonce, _, _ = seed_gate.solve(challenge)
+                self.assertIsNotNone(nonce)
+            finally:
+                seed_gate.close()
+
+            tax_lock = threading.Lock()
+            tax_credits = []
+
+            class ThreadSafeLedger:
+                def record_pow_tax(self, **kwargs):
+                    with tax_lock:
+                        tax_credits.append(kwargs)
+
+            ledger = ThreadSafeLedger()
+            rendezvous = threading.Barrier(8)
+
+            def redeem(_idx: int):
+                worker_gate = pow_gate.PoWGate(
+                    secret=secret, bounty_ledger=ledger, replay_db_path=db_path
+                )
+                try:
+                    rendezvous.wait(timeout=10)
+                    return worker_gate.verify_solution(
+                        challenge, nonce, self.client_ip, check_replay=True
+                    )
+                finally:
+                    worker_gate.close()
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(redeem, range(8)))
+
+            self.assertEqual(results.count((True, "verified")), 1)
+            self.assertEqual(results.count((False, "challenge_already_consumed")), 7)
+            self.assertEqual(len(tax_credits), 1)
+
+    def test_sqlite_full_cache_retains_live_replays_and_recovers_after_expiry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "bounded_replay.sqlite"
+            now = int(time.time())
+            gate = pow_gate.PoWGate(secret=self.gate.secret, replay_db_path=db_path)
+            try:
+                with patch.object(pow_gate, "MAX_REPLAY_CACHE_SIZE", 2), \
+                     patch.object(pow_gate.time, "time", return_value=now):
+                    solved = []
+                    for _ in range(3):
+                        challenge = gate.generate_challenge(self.client_ip, difficulty=1)
+                        nonce, _, _ = gate.solve(challenge)
+                        solved.append((challenge, nonce))
+                    self.assertEqual(
+                        gate.verify_solution(*solved[0], self.client_ip, check_replay=True),
+                        (True, "verified"),
+                    )
+                    self.assertEqual(
+                        gate.verify_solution(*solved[1], self.client_ip, check_replay=True),
+                        (True, "verified"),
+                    )
+                    self.assertEqual(
+                        gate.verify_solution(*solved[2], self.client_ip, check_replay=True),
+                        (False, "replay_cache_full"),
+                    )
+                    self.assertEqual(
+                        gate.verify_solution(*solved[0], self.client_ip, check_replay=True),
+                        (False, "challenge_already_consumed"),
+                    )
+                    row_count = gate._db_conn.execute("SELECT COUNT(*) FROM pow_consumed").fetchone()[0]
+                    self.assertEqual(row_count, 2)
+
+                with patch.object(pow_gate, "MAX_REPLAY_CACHE_SIZE", 2), \
+                     patch.object(pow_gate.time, "time", return_value=now + gate.ttl + 31):
+                    challenge = gate.generate_challenge(self.client_ip, difficulty=1)
+                    nonce, _, _ = gate.solve(challenge)
+                    self.assertEqual(
+                        gate.verify_solution(challenge, nonce, self.client_ip, check_replay=True),
+                        (True, "verified"),
+                    )
+                    row_count = gate._db_conn.execute("SELECT COUNT(*) FROM pow_consumed").fetchone()[0]
+                    self.assertEqual(row_count, 1)
+            finally:
+                gate.close()
 
 
 if __name__ == "__main__":

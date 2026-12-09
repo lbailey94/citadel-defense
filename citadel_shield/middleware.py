@@ -73,6 +73,7 @@ class CitadelShieldMiddleware:
         state_dir: pathlib.Path | None = None,
         protected_prefixes: tuple[str, ...] = ("/api/heavy",),
         pow_gate: vpg.PoWGate | None = None,
+        pow_replay_db_path: pathlib.Path | str | None = None,
     ):
         self.app = app
         self.enable_deception = enable_deception
@@ -86,6 +87,7 @@ class CitadelShieldMiddleware:
         self.admission_counts: dict[str, int] = {}
         self.decoy_paths = decoy_paths or DEFAULT_DECOY_PATHS
         self.state_dir = state_dir or pathlib.Path(os.environ.get("VIOLET_STATE_DIR", "/tmp/citadel"))
+        self.pow_replay_db_path = pow_replay_db_path
 
         self.twin = None
         self.pow_gate = None
@@ -100,7 +102,12 @@ class CitadelShieldMiddleware:
                     not vpg.MIN_POW_DIFFICULTY <= pow_difficulty <= vpg.MAX_POW_DIFFICULTY):
                 raise ValueError("pow_difficulty must be an integer between 1 and 8")
             # An explicitly enabled protection must not silently become passthrough.
-            self.pow_gate = pow_gate if pow_gate is not None else vpg.PoWGate()
+            if pow_gate is not None:
+                self.pow_gate = pow_gate
+            elif pow_replay_db_path is not None:
+                self.pow_gate = vpg.PoWGate(replay_db_path=pow_replay_db_path)
+            else:
+                self.pow_gate = vpg.PoWGate()
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
         if scope["type"] != "http":

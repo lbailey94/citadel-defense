@@ -298,3 +298,50 @@ async def test_shared_gate_replay_custody_between_middleware_instances():
 def test_invalid_protected_routes_refuse_startup(prefixes):
     with pytest.raises(ValueError):
         CitadelShieldMiddleware(MockASGIApp(), protected_prefixes=prefixes)
+
+
+@pytest.mark.asyncio
+async def test_pow_replay_db_path_persists_replay_custody_across_middleware_restart(tmp_path, monkeypatch):
+    from citadel_shield import middleware as mw_module
+
+    db_path = tmp_path / "middleware_pow_replay.sqlite"
+    shared_secret = b"middleware-restart-secret-32byte"
+    monkeypatch.setattr(mw_module.vpg, "_load_or_create_secret", lambda fail_closed=None: shared_secret)
+
+    app1 = MockASGIApp()
+    shield1 = CitadelShieldMiddleware(
+        app1,
+        enable_deception=False,
+        enable_pow_gate=True,
+        pow_difficulty=1,
+        pow_replay_db_path=db_path,
+    )
+    try:
+        issued = await _pow_request(shield1)
+        assert issued[0]["status"] == 428
+        challenge = json.loads(issued[1]["body"])["challenge"]
+        nonce, _, _ = shield1.pow_gate.solve(challenge)
+        assert nonce is not None
+        header = (b"x-citadel-pow-solution", json.dumps({"challenge": challenge, "nonce": nonce}).encode())
+
+        accepted = await _pow_request(shield1, [header])
+        assert app1.called is True
+        assert accepted[0]["status"] == 200
+    finally:
+        shield1.pow_gate.close()
+
+    app2 = MockASGIApp()
+    shield2 = CitadelShieldMiddleware(
+        app2,
+        enable_deception=False,
+        enable_pow_gate=True,
+        pow_difficulty=1,
+        pow_replay_db_path=db_path,
+    )
+    try:
+        replayed = await _pow_request(shield2, [header])
+        assert app2.called is False
+        assert replayed[0]["status"] == 428
+        assert json.loads(replayed[1]["body"])["reason"] == "challenge_already_consumed"
+    finally:
+        shield2.pow_gate.close()

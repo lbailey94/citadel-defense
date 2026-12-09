@@ -18,6 +18,7 @@ import hmac
 import json
 import os
 import secrets
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -65,13 +66,70 @@ class PoWGate:
         ttl_seconds: int = DEFAULT_CHALLENGE_TTL,
         bounty_ledger: Any | None = None,
         fail_closed: bool | None = None,
+        replay_db_path: str | Path | None = None,
     ):
         self.secret = secret if secret is not None else _load_or_create_secret(fail_closed=fail_closed)
         self.ttl = ttl_seconds
         self.bounty_ledger = bounty_ledger
         self._consumed_lock = threading.Lock()
-        # Maps replay_token -> expiration_timestamp
+        # Maps replay_token -> expiration_timestamp (used when replay_db_path is None)
         self._consumed_challenges: dict[str, int] = {}
+        self.replay_db_path = replay_db_path
+        self._db_conn: sqlite3.Connection | None = None
+        if replay_db_path is not None:
+            self._init_replay_db(replay_db_path)
+
+    @staticmethod
+    def _is_memory_db(db_path: str) -> bool:
+        return db_path == ":memory:" or db_path.startswith("file::memory:") or "mode=memory" in db_path
+
+    def _init_replay_db(self, replay_db_path: str | Path) -> None:
+        db_str = str(replay_db_path)
+        is_uri = db_str.startswith("file:")
+        is_memory = self._is_memory_db(db_str)
+        if not is_memory and not is_uri:
+            Path(db_str).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            db_str,
+            uri=is_uri,
+            timeout=5.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            if not is_memory:
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pow_consumed ("
+                "replay_token TEXT PRIMARY KEY, "
+                "expires_at INTEGER NOT NULL"
+                ")"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pow_consumed_exp "
+                "ON pow_consumed (expires_at)"
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            conn.close()
+            raise
+        self._db_conn = conn
+
+    def close(self) -> None:
+        """Close the SQLite replay database connection, if open."""
+        with self._consumed_lock:
+            if self._db_conn is not None:
+                try:
+                    self._db_conn.close()
+                finally:
+                    self._db_conn = None
 
     def _sign(self, payload: str) -> str:
         return hmac.new(self.secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -81,6 +139,66 @@ class PoWGate:
         expired = [token for token, exp in self._consumed_challenges.items() if exp <= now]
         for token in expired:
             self._consumed_challenges.pop(token, None)
+
+    def _claim_replay_token_memory(
+        self,
+        replay_token: str,
+        now: int,
+        expires_at: int,
+        check_replay: bool,
+    ) -> tuple[bool, str | None, bool]:
+        with self._consumed_lock:
+            self._prune_consumed_cache(now)
+            is_consumed = replay_token in self._consumed_challenges
+            if check_replay and is_consumed:
+                return False, "challenge_already_consumed", False
+            if not is_consumed:
+                if len(self._consumed_challenges) >= MAX_REPLAY_CACHE_SIZE:
+                    return False, "replay_cache_full", False
+                self._consumed_challenges[replay_token] = expires_at
+            return True, None, not is_consumed
+
+    def _claim_replay_token_sqlite(
+        self,
+        replay_token: str,
+        now: int,
+        expires_at: int,
+        check_replay: bool,
+    ) -> tuple[bool, str | None, bool]:
+        """Atomically prune expired tokens and claim replay_token in SQLite."""
+        with self._consumed_lock:
+            conn = self._db_conn
+            if conn is None:
+                raise RuntimeError("PoWGate replay database is closed")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM pow_consumed WHERE expires_at <= ?", (now,))
+                row = conn.execute(
+                    "SELECT 1 FROM pow_consumed WHERE replay_token = ?",
+                    (replay_token,),
+                ).fetchone()
+                is_consumed = row is not None
+                if check_replay and is_consumed:
+                    conn.execute("COMMIT")
+                    return False, "challenge_already_consumed", False
+                if not is_consumed:
+                    count = conn.execute("SELECT COUNT(*) FROM pow_consumed").fetchone()[0]
+                    if count >= MAX_REPLAY_CACHE_SIZE:
+                        conn.execute("COMMIT")
+                        return False, "replay_cache_full", False
+                    conn.execute(
+                        "INSERT INTO pow_consumed (replay_token, expires_at) VALUES (?, ?)",
+                        (replay_token, expires_at),
+                    )
+                conn.execute("COMMIT")
+                return True, None, not is_consumed
+            except Exception:
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
 
     def generate_challenge(self, client_ip: str, difficulty: int = 4, now: int | None = None) -> dict:
         """Mint a stateless cryptographic client puzzle.
@@ -172,16 +290,19 @@ class PoWGate:
         # 4. Claim the challenge atomically. All valid nonces share one admission
         # and one accounting credit; the check and insert cannot race.
         replay_token = sig
-        with self._consumed_lock:
-            self._prune_consumed_cache(now)
-            is_consumed = replay_token in self._consumed_challenges
-            if check_replay and is_consumed:
-                return False, "challenge_already_consumed"
-            if not is_consumed:
-                if len(self._consumed_challenges) >= MAX_REPLAY_CACHE_SIZE:
-                    return False, "replay_cache_full"
-                self._consumed_challenges[replay_token] = created_at + self.ttl + 30
-        if not is_consumed:
+        expires_at = created_at + self.ttl + 30
+        if self._db_conn is not None or self.replay_db_path is not None:
+            allowed, reject_reason, newly_claimed = self._claim_replay_token_sqlite(
+                replay_token, now, expires_at, check_replay
+            )
+        else:
+            allowed, reject_reason, newly_claimed = self._claim_replay_token_memory(
+                replay_token, now, expires_at, check_replay
+            )
+        if not allowed:
+            return False, reject_reason  # type: ignore[return-value]
+
+        if newly_claimed:
             if record_tax and self.bounty_ledger is not None:
                 try:
                     estimated_iters = 16 ** difficulty
