@@ -604,3 +604,78 @@ def authorize_tool_followup(
         "raw_sha256": reply.raw_sha256,
         "receipt_sha256": reply.receipt_sha256,
     }
+
+
+def sanitize_untrusted_text(
+    raw_text: str | bytes,
+    *,
+    tool_name: str = "external_text",
+    source_uri: str = "",
+) -> UntrustedToolReply:
+    """Sanitize arbitrary untrusted text/RAG/MCP input into an `UntrustedToolReply`."""
+    return sanitize_tool_reply(raw_text, tool_name=tool_name, source_uri=source_uri)
+
+
+class KekkaiIPISanitizer:
+    """Object-oriented wrapper around Kekkai IPI sanitization and capability gating."""
+
+    def __init__(self, *, default_tool_name: str = "external_text") -> None:
+        if not isinstance(default_tool_name, str) or not default_tool_name.strip():
+            raise ValueError("default_tool_name must be a non-empty string")
+        self.default_tool_name = default_tool_name.strip()
+
+    def sanitize(
+        self,
+        raw_text: str | bytes,
+        *,
+        tool_name: str | None = None,
+        source_uri: str = "",
+    ) -> UntrustedToolReply:
+        """Sanitize untrusted external content into a sealed `UntrustedToolReply`."""
+        return sanitize_tool_reply(
+            raw_text,
+            tool_name=tool_name or self.default_tool_name,
+            source_uri=source_uri,
+        )
+
+    def sanitize_dict(
+        self,
+        raw_text: str | bytes,
+        *,
+        tool_name: str | None = None,
+        source_uri: str = "",
+    ) -> dict[str, Any]:
+        """Sanitize untrusted content and return a JSON-serializable summary dict."""
+        reply = self.sanitize(raw_text, tool_name=tool_name, source_uri=source_uri)
+        return {
+            "tool_name": reply.tool_name,
+            "source_uri": reply.source_uri,
+            "raw_sha256": reply.raw_sha256,
+            "sanitized_text": reply.sanitized_text,
+            "trust_level": reply.trust_level,
+            "stripped_bidi_count": reply.stripped_bidi_count,
+            "stripped_control_tokens": list(reply.stripped_control_tokens),
+            "injection_signals": list(reply.injection_signals),
+            "quarantined": reply.quarantined,
+            "receipt_sha256": reply.receipt_sha256,
+        }
+
+    def authorize_followup(
+        self,
+        reply: UntrustedToolReply | Any,
+        requested_capability: str,
+        *,
+        granted_capabilities: Iterable[str] = (),
+        allow_untrusted_privileged: bool = False,
+        expected_raw_sha256: str | None = None,
+        raw_text: str | bytes | None = None,
+    ) -> dict[str, Any]:
+        """Delegate follow-up capability authorization to `authorize_tool_followup`."""
+        return authorize_tool_followup(
+            reply,
+            requested_capability,
+            granted_capabilities=granted_capabilities,
+            allow_untrusted_privileged=allow_untrusted_privileged,
+            expected_raw_sha256=expected_raw_sha256,
+            raw_text=raw_text,
+        )

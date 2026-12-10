@@ -89,7 +89,7 @@ async def test_env_lure_interception():
     assert inner_app.called is False
     assert sent_events[0]["status"] == 200
     headers_dict = dict(sent_events[0]["headers"])
-    assert headers_dict[b"server"] == b"Citadel-Shield/3.0"
+    assert headers_dict[b"server"] == b"Citadel-Shield/3.1"
     assert headers_dict[b"x-citadel-defense"] == b"ACTIVE"
 
     body = sent_events[1]["body"].decode("utf-8")

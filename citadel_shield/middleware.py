@@ -21,7 +21,7 @@ import os
 import pathlib
 import sys
 from typing import Callable, Iterable
-from urllib.parse import urlparse
+from urllib.parse import unquote_plus, urlparse
 
 # Ensure local imports resolve
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "defense"))
@@ -31,6 +31,7 @@ try:
 except ImportError:
     vdt = None
 
+from defense import kekkai_ipi_sanitizer as kekkai_ipi
 from defense import violet_pow_gate as vpg
 
 logger = logging.getLogger("citadel_shield")
@@ -41,6 +42,7 @@ DEFAULT_DECOY_PATHS = {
     "/api/v1/namespaces", "/v1.24/containers/json", "/aws/credentials"
 }
 MAX_POW_HEADER_BYTES = 4096
+MAX_IPI_BODY_BYTES = 1_048_576
 ADMISSION_HEADER_NAMES = frozenset({
     b"x-citadel-pow-solution",
     b"x-citadel-admission",
@@ -49,6 +51,9 @@ ADMISSION_HEADER_NAMES = frozenset({
     b"authorization",
     b"proxy-authorization",
 })
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
+_SIIT_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0/96")
 
 
 def _has_rfc9110_ctl_or_del(raw: bytes) -> bool:
@@ -109,6 +114,20 @@ def _is_non_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
             return _is_non_global_ip(addr.ipv4_mapped)
+        # RFC 8215 local-use NAT64 is always non-global
+        if addr in _NAT64_LOCAL_NET:
+            return True
+        # RFC 6052 well-known NAT64 (64:ff9b::/96) and SIIT / IPv4-translated (::ffff:0:0/96)
+        if addr in _NAT64_WELL_KNOWN_NET or addr in _SIIT_TRANSLATED_NET:
+            return _is_non_global_ip(ipaddress.IPv4Address(addr.packed[12:]))
+        # 6to4 (2002::/16) embedded IPv4
+        if addr.sixtofour is not None and _is_non_global_ip(addr.sixtofour):
+            return True
+        # Teredo (2001::/32) embedded server & client IPv4
+        if addr.teredo is not None:
+            server_ip, client_ip = addr.teredo
+            if _is_non_global_ip(server_ip) or _is_non_global_ip(client_ip):
+                return True
         # Check IPv4-compatible IPv6 (::w.x.y.z)
         if addr.packed[:12] == b"\x00" * 12 and int(addr) > 1:
             v4 = ipaddress.IPv4Address(addr.packed[12:])
@@ -186,11 +205,15 @@ class CitadelShieldMiddleware:
         pow_gate: vpg.PoWGate | None = None,
         pow_replay_db_path: pathlib.Path | str | None = None,
         allowed_hosts: Iterable[str] | None = None,
+        enable_ipi_guard: bool = False,
+        max_ipi_body_bytes: int = MAX_IPI_BODY_BYTES,
     ):
         self.app = app
         self.enable_deception = enable_deception
         self.enable_pow_gate = enable_pow_gate
         self.pow_difficulty = pow_difficulty
+        self.enable_ipi_guard = bool(enable_ipi_guard)
+        self.max_ipi_body_bytes = int(max_ipi_body_bytes)
         if (not isinstance(protected_prefixes, tuple) or not protected_prefixes or
                 any(not isinstance(prefix, str) or not prefix.startswith("/") or
                     "?" in prefix or "#" in prefix for prefix in protected_prefixes)):
@@ -329,8 +352,103 @@ class CitadelShieldMiddleware:
                 await self._send_response(send, 428, b"application/json", body)
                 return
 
-        # 3. Allow legitimate request to proceed
-        await self.app(scope, receive, send)
+        # 3. Optional Kekkai IPI request/query inspection
+        app_receive = receive
+        if self.enable_ipi_guard:
+            query_bytes = scope.get("query_string", b"")
+            if isinstance(query_bytes, (bytes, bytearray)) and query_bytes:
+                query_text = unquote_plus(bytes(query_bytes).decode("utf-8", errors="replace"))
+                q_reply = kekkai_ipi.sanitize_tool_reply(
+                    query_text,
+                    tool_name="http_query",
+                    source_uri=path,
+                )
+                if q_reply.quarantined:
+                    self.admission_counts["ipi_guard_blocked"] = (
+                        self.admission_counts.get("ipi_guard_blocked", 0) + 1
+                    )
+                    await self._send_response(
+                        send,
+                        400,
+                        b"application/json",
+                        json.dumps({
+                            "error": "Indirect prompt injection detected in query",
+                            "reason": "ipi_guard_blocked",
+                            "signals": list(q_reply.injection_signals),
+                            "receipt_sha256": q_reply.receipt_sha256,
+                        }).encode("utf-8"),
+                    )
+                    return
+
+            method = str(scope.get("method", "GET")).upper()
+            if receive is not None and method in ("POST", "PUT", "PATCH"):
+                chunks: list[bytes] = []
+                total = 0
+                more_body = True
+                while more_body:
+                    event = await receive()
+                    ev_type = event.get("type")
+                    if ev_type == "http.disconnect":
+                        chunks.append(b"")
+                        break
+                    chunk = event.get("body", b"")
+                    if isinstance(chunk, (bytes, bytearray)):
+                        total += len(chunk)
+                        if total > self.max_ipi_body_bytes:
+                            self.admission_counts["ipi_guard_body_too_large"] = (
+                                self.admission_counts.get("ipi_guard_body_too_large", 0) + 1
+                            )
+                            await self._send_response(
+                                send,
+                                413,
+                                b"application/json",
+                                b'{"error":"Request body exceeds IPI inspection limit","reason":"ipi_guard_body_too_large"}',
+                            )
+                            return
+                        chunks.append(bytes(chunk))
+                    more_body = bool(event.get("more_body", False))
+                full_body = b"".join(chunks)
+                if full_body:
+                    b_reply = kekkai_ipi.sanitize_tool_reply(
+                        full_body,
+                        tool_name="http_body",
+                        source_uri=path,
+                    )
+                    if b_reply.quarantined:
+                        self.admission_counts["ipi_guard_blocked"] = (
+                            self.admission_counts.get("ipi_guard_blocked", 0) + 1
+                        )
+                        await self._send_response(
+                            send,
+                            400,
+                            b"application/json",
+                            json.dumps({
+                                "error": "Indirect prompt injection detected in request body",
+                                "reason": "ipi_guard_blocked",
+                                "signals": list(b_reply.injection_signals),
+                                "receipt_sha256": b_reply.receipt_sha256,
+                            }).encode("utf-8"),
+                        )
+                        return
+
+                body_sent = False
+
+                async def _replay_receive() -> dict:
+                    nonlocal body_sent
+                    if not body_sent:
+                        body_sent = True
+                        return {"type": "http.request", "body": full_body, "more_body": False}
+                    return {"type": "http.disconnect"}
+
+                app_receive = _replay_receive
+
+        # 4. Allow legitimate request to proceed
+        await self.app(scope, app_receive, send)
+
+    def close(self) -> None:
+        """Release any resources held by the middleware (such as SQLite PoWGate)."""
+        if self.pow_gate is not None and hasattr(self.pow_gate, "close"):
+            self.pow_gate.close()
 
     async def _send_response(self, send: Callable, status: int, content_type: bytes, body: bytes) -> None:
         await send({
@@ -339,7 +457,7 @@ class CitadelShieldMiddleware:
             "headers": [
                 (b"content-type", content_type),
                 (b"content-length", str(len(body)).encode("ascii")),
-                (b"server", b"Citadel-Shield/3.0"),
+                (b"server", b"Citadel-Shield/3.1"),
                 (b"x-citadel-defense", b"ACTIVE"),
             ],
         })
