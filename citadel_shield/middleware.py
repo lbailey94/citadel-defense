@@ -143,6 +143,64 @@ def _is_non_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     )
 
 
+def _parse_ipv4_component(part: str) -> int | None:
+    """Parse one inet_aton component (decimal, 0x hex, or 0-prefixed octal)."""
+    if not part:
+        return None
+    try:
+        if part.startswith("0x"):
+            if len(part) == 2 or any(c not in "0123456789abcdef" for c in part[2:]):
+                return None
+            return int(part, 16)
+        if len(part) > 1 and part.startswith("0") and all(c in "01234567" for c in part):
+            return int(part, 8)
+        if part.isdigit():
+            return int(part, 10)
+    except ValueError:
+        return None
+    return None
+
+
+def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Decode decimal, hex, octal, and short-form IPv4 literals.
+
+    Returns None when ``host`` is not an IPv4 literal (ordinary DNS names).
+    """
+    if "." not in host:
+        if not (host.isdigit() or host.startswith("0x") or (host.startswith("0") and len(host) > 1)):
+            return None
+        value = _parse_ipv4_component(host)
+        if value is None or value > 0xFFFFFFFF:
+            return None
+        return ipaddress.IPv4Address(value)
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    values: list[int] = []
+    for part in parts:
+        value = _parse_ipv4_component(part)
+        if value is None:
+            return None
+        values.append(value)
+    if len(values) == 2:
+        if values[0] > 0xFF or values[1] > 0xFFFFFF:
+            return None
+        packed = (values[0] << 24) | values[1]
+    elif len(values) == 3:
+        if values[0] > 0xFF or values[1] > 0xFF or values[2] > 0xFFFF:
+            return None
+        packed = (values[0] << 24) | (values[1] << 16) | values[2]
+    elif len(values) == 4:
+        if any(v > 0xFF for v in values):
+            return None
+        packed = (values[0] << 24) | (values[1] << 16) | (values[2] << 8) | values[3]
+    else:
+        packed = values[0]
+        if packed > 0xFFFFFFFF:
+            return None
+    return ipaddress.IPv4Address(packed)
+
+
 def validate_ssrf_url(url: str) -> tuple[bool, str]:
     """Fail-closed URL validation blocking non-http(s), loopback, link-local, and IPv6-mapped SSRF."""
     raw = str(url or "").strip()
@@ -167,26 +225,12 @@ def validate_ssrf_url(url: str) -> tuple[bool, str]:
         return True, "ok"
     except ValueError:
         pass
-    # Catch integer / hex / octal IPv4 encodings (e.g., 2130706433, 0x7f000001, 0177.0.0.1)
-    if low_host.startswith("0x") or low_host.isdigit():
-        try:
-            int_val = int(low_host, 0)
-            if 0 <= int_val <= 0xFFFFFFFF:
-                v4 = ipaddress.IPv4Address(int_val)
-                if _is_non_global_ip(v4):
-                    return False, "blocked_non_global_ip"
-        except ValueError:
-            pass
-    parts = low_host.split(".")
-    if len(parts) == 4 and all(p.startswith("0") and len(p) > 1 and all(c in "01234567" for c in p) or p.isdigit() for p in parts):
-        try:
-            octets = [int(p, 8) if (p.startswith("0") and len(p) > 1) else int(p, 10) for p in parts]
-            if all(0 <= o <= 255 for o in octets):
-                v4 = ipaddress.IPv4Address(bytes(octets))
-                if _is_non_global_ip(v4):
-                    return False, "blocked_non_global_ip"
-        except ValueError:
-            pass
+    # inet_aton decimal / hex / octal and short forms (2130706433, 0x7f000001, 0177.0.0.1, 127.1).
+    obfuscated = _parse_obfuscated_ipv4(low_host)
+    if obfuscated is not None:
+        if _is_non_global_ip(obfuscated):
+            return False, "blocked_non_global_ip"
+        return True, "ok"
     return True, "ok"
 
 

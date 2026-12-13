@@ -22,7 +22,7 @@ try:
     from violet_digital_twin import ProceduralDigitalTwin
     from violet_gas_trap import GasTrapHoneypot
     from violet_live_sweeper import LiveGasSweeper
-    from violet_pow_gate import PoWGate
+    from violet_pow_gate import PoWGate, SQLiteReplayStore
 except ImportError:
     pass
 
@@ -54,6 +54,7 @@ __all__ = [
     "validate_ssrf_url",
     "validate_host_header",
     "PoWGate",
+    "SQLiteReplayStore",
     "KekkaiIPISanitizer",
     "UntrustedToolReply",
     "sanitize_untrusted_text",

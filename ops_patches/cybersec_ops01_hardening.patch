@@ -1,6 +1,6 @@
 --- a/ops/cybersec.py
 +++ b/ops/cybersec.py
-@@ -10,11 +10,14 @@
+@@ -10,12 +10,14 @@
  import argparse
  import datetime as dt
  import fcntl
@@ -11,15 +11,17 @@
  import os
  import re
  import shutil
-+import stat
+ import stat
  import subprocess
  import sys
  import time
-@@ -53,7 +56,24 @@
+@@ -67,9 +69,26 @@
  DELTA_SCRIPT = DISCOVERY_SCRIPT.with_name("violet_delta_watch.py")
  MINER_SCRIPT = DISCOVERY_SCRIPT.with_name("violet_invariant_miner.py")
  VERIFY_SCRIPT = DISCOVERY_SCRIPT.with_name("violet_verify.py")
 +SCRIPT_PINS_PATH = OPS_DIR / "script_pins.json"
+ H1_CLIENT_SCRIPT = BASE_DIR / "tools" / "h1_api_client.py"
+ H1_SNAPSHOT_PATH = STATE_DIR / "h1-api-snapshot.json"
  BOARD_DIR = Path.home() / "SharedWorkspace" / "board"
 +
 +ALLOWED_CONFIG_KEYS = frozenset({
