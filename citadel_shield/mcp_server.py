@@ -24,9 +24,14 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from citadel_shield.api import (
+    BASE_MAINNET_CAIP2,
+    BASE_USDC_ASSET,
     CITADEL_VERSION,
     DEFAULT_MCP_HOST,
+    DEFAULT_X402_PAY_TO,
     CitadelService,
+    LocalHMACx402Verifier,
+    _b64_json_encode,
     _read_asgi_json,
     _send_json,
 )
@@ -147,6 +152,10 @@ class CitadelMCPServer:
         pow_difficulty: int = 4,
         airlock_signing_seed: bytes | None = None,
         mcp_host: str = DEFAULT_MCP_HOST,
+        x402_verifier: Callable[[str, dict[str, Any]], Any] | None = None,
+        paid_tools: dict[str, int] | None = None,
+        x402_pay_to: str = DEFAULT_X402_PAY_TO,
+        x402_hmac_secret: bytes | None = None,
     ) -> None:
         self._owns_service = service is None
         self.service = service or CitadelService(
@@ -157,6 +166,16 @@ class CitadelMCPServer:
             mcp_host=mcp_host,
         )
         self.mcp_host = mcp_host
+        self.paid_tools: dict[str, int] = dict(paid_tools) if paid_tools else {}
+        self.x402_pay_to = x402_pay_to
+        if x402_verifier is not None:
+            self.x402_verifier: Callable[[str, dict[str, Any]], Any] | None = x402_verifier
+        elif x402_hmac_secret is not None:
+            self.x402_verifier = LocalHMACx402Verifier(secret=x402_hmac_secret)
+        elif self.paid_tools:
+            self.x402_verifier = self.service.x402_verifier or LocalHMACx402Verifier()
+        else:
+            self.x402_verifier = None
 
     def close(self) -> None:
         if self._owns_service:
@@ -296,9 +315,109 @@ class CitadelMCPServer:
                 out_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
                 out_stream.flush()
 
-    def as_asgi_app(self) -> Callable:
+    def _build_tool_payment_requirement(
+        self,
+        tool_name: str,
+        amount: int,
+        pay_to: str,
+    ) -> dict[str, Any]:
+        return {
+            "x402Version": 2,
+            "resource": {
+                "url": f"mcp://tools/{tool_name}",
+                "description": f"Citadel-Shield metered MCP tool {tool_name}",
+                "mimeType": "application/json",
+            },
+            "accepts": [
+                {
+                    "scheme": "exact",
+                    "network": BASE_MAINNET_CAIP2,
+                    "amount": str(amount),
+                    "asset": BASE_USDC_ASSET,
+                    "payTo": pay_to,
+                    "maxTimeoutSeconds": 300,
+                    "extra": {"name": "USD Coin", "version": "2"},
+                }
+            ],
+        }
+
+    def _check_x402_gate(
+        self,
+        body: Any,
+        headers: list[tuple[bytes, bytes]] | dict[str, str],
+        *,
+        verifier: Callable[[str, dict[str, Any]], Any] | None,
+        paid_tools: dict[str, int],
+        pay_to: str,
+    ) -> tuple[int | None, dict[str, Any] | None, list[tuple[bytes, bytes]]]:
+        """Enforce opt-in x402 gating on metered MCP `tools/call` invocations."""
+        if not paid_tools or not isinstance(body, dict):
+            return None, None, []
+        if body.get("method") != "tools/call":
+            return None, None, []
+        params = body.get("params")
+        if not isinstance(params, dict):
+            return None, None, []
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or tool_name not in paid_tools:
+            return None, None, []
+
+        requirement = self._build_tool_payment_requirement(tool_name, paid_tools[tool_name], pay_to)
+        payment_header: str | None = None
+        if isinstance(headers, dict):
+            for hk, hv in headers.items():
+                if str(hk).lower() in ("payment-signature", "x-payment"):
+                    payment_header = str(hv).strip()
+                    break
+        else:
+            for raw_name, raw_val in headers:
+                if bytes(raw_name).lower() in (b"payment-signature", b"x-payment"):
+                    payment_header = bytes(raw_val).decode("latin-1", errors="ignore").strip()
+                    break
+
+        if not payment_header:
+            req_b64 = _b64_json_encode(requirement).encode("ascii")
+            return (
+                402,
+                {"error": "Payment Required", "reason": "missing_payment_header", **requirement},
+                [(b"payment-required", req_b64)],
+            )
+
+        active_verifier = verifier or LocalHMACx402Verifier()
+        outcome = active_verifier(payment_header, requirement)
+        if isinstance(outcome, tuple):
+            paid_ok, settlement_info = outcome
+        else:
+            paid_ok, settlement_info = bool(outcome), {"success": bool(outcome)}
+
+        if not paid_ok:
+            req_b64 = _b64_json_encode(requirement).encode("ascii")
+            return (
+                402,
+                {
+                    "error": "Payment Required",
+                    "reason": settlement_info.get("reason", "payment_verification_failed"),
+                    **requirement,
+                },
+                [(b"payment-required", req_b64)],
+            )
+
+        return None, None, [(b"payment-response", _b64_json_encode(settlement_info).encode("ascii"))]
+
+    def as_asgi_app(
+        self,
+        *,
+        x402_verifier: Callable[[str, dict[str, Any]], Any] | None = None,
+        paid_tools: dict[str, int] | None = None,
+        x402_pay_to: str | None = None,
+    ) -> Callable:
         """Return an ASGI 3.0 Streamable HTTP MCP endpoint (`POST /mcp`, `GET /health`)."""
         server = self
+        active_paid_tools = dict(paid_tools) if paid_tools is not None else dict(self.paid_tools)
+        active_pay_to = x402_pay_to if x402_pay_to is not None else self.x402_pay_to
+        active_verifier = x402_verifier if x402_verifier is not None else self.x402_verifier
+        if active_paid_tools and active_verifier is None:
+            active_verifier = LocalHMACx402Verifier()
 
         async def _mcp_asgi(scope: dict, receive: Callable, send: Callable) -> None:
             if scope.get("type") != "http":
@@ -313,12 +432,23 @@ class CitadelMCPServer:
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "mcp_host": server.mcp_host,
                     "mcp_path": "/mcp",
+                    "x402_enabled": bool(active_paid_tools),
                 })
                 return
             if method == "POST" and path in ("/mcp", MCP_ENDPOINT_PATH):
                 body, parse_status, parse_err = await _read_asgi_json(receive)
                 if body is None:
                     await _send_json(send, parse_status, _jsonrpc_error(None, -32700, parse_err))
+                    return
+                gate_status, gate_payload, extra_headers = server._check_x402_gate(
+                    body,
+                    list(scope.get("headers", [])),
+                    verifier=active_verifier,
+                    paid_tools=active_paid_tools,
+                    pay_to=active_pay_to,
+                )
+                if gate_status is not None and gate_payload is not None:
+                    await _send_json(send, gate_status, gate_payload, extra_headers=extra_headers)
                     return
                 response = server.handle_message(body)
                 if response is None:
@@ -329,7 +459,7 @@ class CitadelMCPServer:
                     })
                     await send({"type": "http.response.body", "body": b""})
                     return
-                await _send_json(send, 200, response)
+                await _send_json(send, 200, response, extra_headers=extra_headers)
                 return
             await _send_json(send, 404, {"error": "Not found", "path": path})
 
@@ -353,12 +483,20 @@ class CitadelMCPServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _write_json(self, status: int, payload: Any) -> None:
+            def _write_json(
+                self,
+                status: int,
+                payload: Any,
+                extra_headers: list[tuple[bytes, bytes]] | None = None,
+            ) -> None:
                 data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Server", f"Citadel-Shield/{CITADEL_VERSION[:3]}")
+                if extra_headers:
+                    for hk, hv in extra_headers:
+                        self.send_header(hk.decode("ascii"), hv.decode("ascii"))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -370,6 +508,7 @@ class CitadelMCPServer:
                         "version": CITADEL_VERSION,
                         "protocolVersion": MCP_PROTOCOL_VERSION,
                         "mcp_host": mcp_server.mcp_host,
+                        "x402_enabled": bool(mcp_server.paid_tools),
                     })
                     return
                 self._write_json(404, {"error": "Not found"})
@@ -387,13 +526,29 @@ class CitadelMCPServer:
                     self._write_json(400, _jsonrpc_error(None, -32700, "Invalid body size"))
                     return
                 raw = self.rfile.read(length)
-                response = mcp_server.handle_message(raw)
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self._write_json(400, _jsonrpc_error(None, -32700, "Parse error"))
+                    return
+                hdr_dict = {k: v for k, v in self.headers.items()}
+                gate_status, gate_payload, extra_headers = mcp_server._check_x402_gate(
+                    parsed,
+                    hdr_dict,
+                    verifier=mcp_server.x402_verifier,
+                    paid_tools=mcp_server.paid_tools,
+                    pay_to=mcp_server.x402_pay_to,
+                )
+                if gate_status is not None and gate_payload is not None:
+                    self._write_json(gate_status, gate_payload, extra_headers=extra_headers)
+                    return
+                response = mcp_server.handle_message(parsed)
                 if response is None:
                     self.send_response(202)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                self._write_json(200, response)
+                self._write_json(200, response, extra_headers=extra_headers)
 
         return ThreadingHTTPServer((host, port), _Handler)
 

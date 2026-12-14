@@ -37,6 +37,15 @@ from citadel_shield.api import (
     create_citadel_fastapi_app,
     create_x402_test_payment_header,
 )
+from citadel_shield.mcp_honeypot import (
+    CORPUS_SCHEMA,
+    CitadelMCPHoneypot,
+    classify_probe_ttps,
+    create_citadel_mcp_honeypot_asgi_app,
+    format_blue_ops_rollup,
+    mint_deterministic_wm1_honeytoken,
+    verify_probe_corpus,
+)
 from citadel_shield.mcp_server import (
     CitadelMCPServer,
     create_citadel_mcp_asgi_app,
@@ -45,6 +54,11 @@ from citadel_shield.middleware import (
     CitadelShieldMiddleware,
     validate_host_header,
     validate_ssrf_url,
+)
+from citadel_shield.preflight_audit import (
+    PREFLIGHT_REPORT_SCHEMA,
+    async_run_mcp_preflight_audit,
+    run_mcp_preflight_audit,
 )
 
 __version__ = "3.1.0"
@@ -68,6 +82,16 @@ __all__ = [
     "create_x402_test_payment_header",
     "CitadelMCPServer",
     "create_citadel_mcp_asgi_app",
+    "CORPUS_SCHEMA",
+    "CitadelMCPHoneypot",
+    "create_citadel_mcp_honeypot_asgi_app",
+    "classify_probe_ttps",
+    "mint_deterministic_wm1_honeytoken",
+    "verify_probe_corpus",
+    "format_blue_ops_rollup",
+    "PREFLIGHT_REPORT_SCHEMA",
+    "run_mcp_preflight_audit",
+    "async_run_mcp_preflight_audit",
     "ProceduralDigitalTwin",
     "CanaryManager",
     "BountyLedger",
