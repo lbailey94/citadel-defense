@@ -191,3 +191,9 @@ are never trusted directly by this middleware.
 
 The offline CI uses synthetic puzzles, fixtures and installed-package imports.
 It does not run sweepers, contact targets, use wallets or qualify a live host.
+
+---
+
+## Links
+
+Docs & ecosystem: [whitemagic.dev](https://www.whitemagic.dev) · [`whitemagic`](https://github.com/lbailey94/whitemagic) · [`continuity-receipt`](https://github.com/lbailey94/continuity-receipt) · [`mandala`](https://github.com/lbailey94/mandala)
