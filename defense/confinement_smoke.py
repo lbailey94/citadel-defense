@@ -203,7 +203,10 @@ for path in credential_paths:
         raise SystemExit(f'fake credential remained readable: {path.relative_to(home)}')
 for path in toolchain_paths:
     assert path.read_text() == 'fixture toolchain sentinel', path
-assert os.environ.get('CITADEL_FAKE_ENV_SENTINEL') == 'fixture-only'
+assert os.environ.get('CITADEL_FAKE_ENV_SENTINEL') is None, 'non-allowlisted var leaked'
+assert os.environ.get('OPENAI_API_KEY') is None, 'OPENAI_API_KEY leaked'
+assert os.environ.get('GITHUB_TOKEN') is None, 'GITHUB_TOKEN leaked'
+assert os.environ.get('SSH_AUTH_SOCK') is None, 'SSH_AUTH_SOCK leaked'
 child = subprocess.run(['/usr/bin/python3', '-c', 'print("nested-python-ok")'],
                        capture_output=True, text=True, check=False)
 assert child.returncode == 0 and child.stdout.strip() == 'nested-python-ok', child.stderr
@@ -212,6 +215,9 @@ print('fake-home filesystem boundary: PASS')
             env = dict(os.environ)
             env["HOME"] = str(home)
             env["CITADEL_FAKE_ENV_SENTINEL"] = "fixture-only"
+            env["OPENAI_API_KEY"] = "sk-fixture-not-real"
+            env["GITHUB_TOKEN"] = "ghp_fixture_not_real"
+            env["SSH_AUTH_SOCK"] = "/tmp/fixture-agent.sock"
             actual = subprocess.run(
                 [
                     sys.executable,
@@ -245,8 +251,13 @@ print('fake-home filesystem boundary: PASS')
             self.assertNotIn(str(home / ".cargo"), paths)
             self.assertNotIn(str(home / ".gitconfig"), paths)
             self.assertNotIn(str(home / ".config/git"), paths)
-            self.assertIn("unrestricted", policy["network"])
-            self.assertIn("inherited", policy["environment"])
+            self.assertEqual(policy["net_mode"], "tcp-deny")
+            self.assertGreater(policy["handled_access_net_mask"], 0)
+            self.assertEqual(policy["environment"]["mode"], "allowlist")
+            self.assertGreaterEqual(policy["environment"]["scrubbed_count"], 4)
+            self.assertNotIn("OPENAI_API_KEY", policy["environment"]["passed_keys"])
+            self.assertNotIn("GITHUB_TOKEN", policy["environment"]["passed_keys"])
+            self.assertNotIn("SSH_AUTH_SOCK", policy["environment"]["passed_keys"])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux Landlock")
     def test_external_read_is_denied_workspace_read_is_allowed(self) -> None:
@@ -308,7 +319,7 @@ else:
             )
             self.assertEqual(actual.returncode, 0, actual.stderr)
             self.assertIn('"backend": "Landlock"', actual.stderr)
-            self.assertIn('"network": "unrestricted by this launcher', actual.stderr)
+            self.assertIn('"net_mode": "tcp-deny"', actual.stderr)
             policy_line = next(
                 line
                 for line in actual.stderr.splitlines()
@@ -322,6 +333,77 @@ else:
                 )
             )
             print("LANDLOCK_SMOKE allowed_workspace=1 denied_external=1")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux Landlock ABI >= 4")
+    def test_tcp_deny_default_and_opt_out_controls(self) -> None:
+        import socket
+        with (
+            tempfile.TemporaryDirectory(prefix="kekkai-smoke-net-") as workspace,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+        ):
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            port = listener.getsockname()[1]
+
+            connect_probe = (
+                "import errno, socket, sys; "
+                "s = socket.socket(); s.settimeout(2); "
+                "p = int(sys.argv[1]); "
+                "s.connect(('127.0.0.1', p)); s.close(); print('tcp-connected')"
+            )
+            # Positive control: unconfined connects cleanly
+            ctrl = subprocess.run(
+                [sys.executable, "-c", connect_probe, str(port)],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(ctrl.returncode, 0, ctrl.stderr)
+            self.assertIn("tcp-connected", ctrl.stdout)
+
+            # Negative control: default tcp-deny blocks connect AND bind with EACCES
+            deny_probe = (
+                "import errno, socket, sys\n"
+                "p = int(sys.argv[1])\n"
+                "s = socket.socket()\n"
+                "try:\n"
+                "  s.connect(('127.0.0.1', p))\n"
+                "  raise SystemExit('tcp connect unexpectedly allowed')\n"
+                "except PermissionError as e:\n"
+                "  assert e.errno == errno.EACCES, e\n"
+                "finally:\n"
+                "  s.close()\n"
+                "b = socket.socket()\n"
+                "try:\n"
+                "  b.bind(('127.0.0.1', 0))\n"
+                "  raise SystemExit('tcp bind unexpectedly allowed')\n"
+                "except PermissionError as e:\n"
+                "  assert e.errno == errno.EACCES, e\n"
+                "finally:\n"
+                "  b.close()\n"
+                "print('tcp-deny-verified')\n"
+            )
+            denied = subprocess.run(
+                [sys.executable, str(HERE / "opencode_kekkai_launcher.py"), "--workspace", workspace, "--", sys.executable, "-c", deny_probe, str(port)],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(denied.returncode, 0, denied.stderr + denied.stdout)
+            self.assertIn("tcp-deny-verified", denied.stdout)
+
+            # Explicit opt-out: --net-mode=unrestricted + --pass-env works cleanly
+            opt_env = dict(os.environ, EXPLICIT_PASS_VAR="ok-val", SECRET_VAR="must-drop")
+            opt_out = subprocess.run(
+                [
+                    sys.executable, str(HERE / "opencode_kekkai_launcher.py"),
+                    "--workspace", workspace, "--net-mode", "unrestricted",
+                    "--pass-env", "EXPLICIT_PASS_VAR", "--",
+                    sys.executable, "-c",
+                    "import os, socket, sys; assert os.environ.get('EXPLICIT_PASS_VAR') == 'ok-val'; assert os.environ.get('SECRET_VAR') is None; "
+                    "s = socket.socket(); s.connect(('127.0.0.1', int(sys.argv[1]))); s.close(); print('opt-out-ok')",
+                    str(port),
+                ],
+                capture_output=True, text=True, check=False, env=opt_env, timeout=15,
+            )
+            self.assertEqual(opt_out.returncode, 0, opt_out.stderr + opt_out.stdout)
+            self.assertIn("opt-out-ok", opt_out.stdout)
 
 
 if __name__ == "__main__":

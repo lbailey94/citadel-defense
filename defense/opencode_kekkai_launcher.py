@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""Fail-closed filesystem confinement for OpenCode child commands.
+"""Fail-closed filesystem, environment, and TCP confinement for OpenCode child commands.
 
-Linux uses Landlock and records the ABI plus the filesystem rules actually
-installed. Landlock network rights are deliberately not handled here: this
-launcher confines filesystem access only and does not claim zero network egress.
-macOS retains its Seatbelt profile. Windows and unknown platforms refuse to run
-until a real, tested confinement backend is available.
+Linux uses Landlock LSM and records the ABI, filesystem rules, TCP network mode,
+and environment scrubbing summary actually installed. On Landlock ABI >= 4, the
+default `--net-mode=tcp-deny` blocks all TCP bind/connect syscalls inside the
+kernel (UDP/ICMP/AF_UNIX require network namespace isolation outside Landlock).
+macOS retains its Seatbelt profile plus environment allowlist scrubbing. Windows
+and unknown platforms refuse to run until a tested confinement backend exists.
 
 Usage:
   python3 opencode_kekkai_launcher.py --workspace /path/to/project -- command args...
+  python3 opencode_kekkai_launcher.py --workspace /path/to/project --pass-env MY_VAR --net-mode unrestricted -- cmd
   python3 opencode_kekkai_launcher.py --workspace /path/to/project --print-darwin-profile
-
-This launcher constrains filesystem access only. Child commands inherit the
-launcher environment unchanged except for temporary-directory variables, and
-network access is unrestricted. It does not provide an environment credential
-airlock or network egress control.
 """
 
 from __future__ import annotations
@@ -55,6 +52,24 @@ ACCESS_FS_MAKE_SYM = 1 << 12
 ACCESS_FS_REFER = 1 << 13       # Landlock ABI 2
 ACCESS_FS_TRUNCATE = 1 << 14    # Landlock ABI 3
 ACCESS_FS_IOCTL_DEV = 1 << 15   # Landlock ABI 5
+
+ACCESS_NET_BIND_TCP = 1 << 0    # Landlock ABI 4
+ACCESS_NET_CONNECT_TCP = 1 << 1 # Landlock ABI 4
+_ALL_NET_TCP = ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
+
+_SAFE_ENV_EXACT = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
+    "TZ", "COLORTERM", "NO_COLOR", "CARGO_HOME", "RUSTUP_HOME",
+})
+_SAFE_ENV_PREFIXES = ("LC_",)
+_SENSITIVE_ENV_DENY_MARKERS = (
+    "KEY", "TOKEN", "SECRET", "PASSWD", "PASSWORD", "CREDENTIAL",
+    "AUTH", "COOKIE", "SESSION", "PRIVATE", "OPENAI_", "ANTHROPIC_",
+    "GEMINI_", "OPENROUTER_", "AWS_", "GH_", "GITHUB_", "GITLAB_",
+    "NPM_", "CARGO_REGISTRY_", "PYPI_", "STRIPE_", "X402_", "CDP_",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "DATABASE_URL",
+)
+_NET_MODES = ("tcp-deny", "unrestricted")
 
 _BASE_FS = (
     ACCESS_FS_EXECUTE
@@ -110,7 +125,6 @@ _ACCESS_NAMES = (
 class LandlockRulesetAttr(ctypes.Structure):
     _fields_ = [
         ("handled_access_fs", ctypes.c_uint64),
-        # Kept zero: this implementation intentionally does not install network rules.
         ("handled_access_net", ctypes.c_uint64),
     ]
 
@@ -215,8 +229,58 @@ def _add_linux_path_rule(
     }
 
 
-def apply_linux_landlock(workspace: str, private_tmp: str) -> dict[str, object]:
+def build_child_env(
+    source_env: dict[str, str] | None = None,
+    private_tmp: str = "",
+    *,
+    inherit_env: bool = False,
+    pass_env: tuple[str, ...] | list[str] = (),
+) -> tuple[dict[str, str], dict[str, object]]:
+    """Construct a scrubbed child environment using a strict allowlist by default."""
+    base = dict(os.environ if source_env is None else source_env)
+    if inherit_env:
+        child_env = dict(base)
+        meta: dict[str, object] = {
+            "mode": "inherited",
+            "scrubbed_count": 0,
+            "passed_keys": sorted(child_env.keys()),
+        }
+    else:
+        explicit = {name for name in pass_env if name}
+        child_env = {}
+        scrubbed_keys: list[str] = []
+        for k, v in base.items():
+            upper = k.upper()
+            if k in explicit:
+                child_env[k] = v
+                continue
+            is_sensitive = any(marker in upper for marker in _SENSITIVE_ENV_DENY_MARKERS)
+            is_safe = k in _SAFE_ENV_EXACT or any(k.startswith(pfx) for pfx in _SAFE_ENV_PREFIXES)
+            if is_safe and not is_sensitive:
+                child_env[k] = v
+            else:
+                scrubbed_keys.append(k)
+        meta = {
+            "mode": "allowlist",
+            "scrubbed_count": len(scrubbed_keys),
+            "passed_keys": sorted(child_env.keys()),
+        }
+    if private_tmp:
+        child_env["TMPDIR"] = private_tmp
+        child_env["TMP"] = private_tmp
+        child_env["TEMP"] = private_tmp
+    return child_env, meta
+
+
+def apply_linux_landlock(
+    workspace: str,
+    private_tmp: str,
+    *,
+    net_mode: str = "tcp-deny",
+) -> dict[str, object]:
     """Install Landlock on the calling process or raise before any child can run."""
+    if net_mode not in _NET_MODES:
+        raise ValueError(f"unsupported net_mode {net_mode!r}; expected one of {_NET_MODES}")
     workspace_path = _resolve_workspace(workspace)
     private_tmp_path = Path(private_tmp).resolve(strict=True)
     if not private_tmp_path.is_dir():
@@ -232,10 +296,14 @@ def apply_linux_landlock(workspace: str, private_tmp: str) -> dict[str, object]:
     if abi < 1:
         raise OSError(errno.EOPNOTSUPP, f"unsupported Landlock ABI {abi}")
 
+    if net_mode == "tcp-deny" and abi < 4:
+        raise OSError(errno.EOPNOTSUPP, f"Landlock TCP deny requires ABI >= 4 (kernel reports ABI {abi})")
+
     handled_access_fs = _supported_fs_access(abi)
+    handled_access_net = _ALL_NET_TCP if net_mode == "tcp-deny" else 0
     attr = LandlockRulesetAttr()
     attr.handled_access_fs = handled_access_fs
-    attr.handled_access_net = 0
+    attr.handled_access_net = handled_access_net
     ctypes.set_errno(0)
     ruleset_fd = _check_syscall(
         libc.syscall(SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0),
@@ -280,15 +348,20 @@ def apply_linux_landlock(workspace: str, private_tmp: str) -> dict[str, object]:
     finally:
         os.close(ruleset_fd)
 
+    net_summary = (
+        "tcp-deny (Landlock ABI >= 4 blocks TCP bind/connect; UDP/ICMP/AF_UNIX require network namespace)"
+        if handled_access_net
+        else "unrestricted by --net-mode=unrestricted"
+    )
     return {
         "backend": "Landlock",
         "abi": abi,
-        "enforced": "filesystem access rights listed below",
+        "enforced": "filesystem access rights listed below" + (" + TCP bind/connect denied" if handled_access_net else ""),
         "handled_access_fs_mask": handled_access_fs,
         "handled_access_fs": _access_names(handled_access_fs),
-        "handled_access_net_mask": 0,
-        "network": "unrestricted by this launcher; no network confinement is installed",
-        "environment": "inherited from launcher; no credential variables are scrubbed",
+        "handled_access_net_mask": handled_access_net,
+        "net_mode": net_mode,
+        "network": net_summary,
         "rules": rules,
     }
 
@@ -329,17 +402,20 @@ def build_darwin_seatbelt_profile(workspace: str, home_dir: str | None = None) -
 """
 
 
-def exec_darwin_seatbelt(workspace: str, cmd: list[str]) -> int:
+def exec_darwin_seatbelt(
+    workspace: str,
+    cmd: list[str],
+    *,
+    inherit_env: bool = False,
+    pass_env: tuple[str, ...] | list[str] = (),
+) -> int:
     workspace_path = _resolve_workspace(workspace)
     profile = build_darwin_seatbelt_profile(workspace)
     sandbox_bin = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
     if not os.path.isfile(sandbox_bin) or not os.access(sandbox_bin, os.X_OK):
         raise RuntimeError("macOS sandbox-exec is unavailable; refusing unconfined execution")
     private_tmp = tempfile.mkdtemp(prefix=".opencode-kekkai-tmp-", dir=str(workspace_path))
-    child_env = os.environ.copy()
-    child_env["TMPDIR"] = private_tmp
-    child_env["TMP"] = private_tmp
-    child_env["TEMP"] = private_tmp
+    child_env, _ = build_child_env(private_tmp=private_tmp, inherit_env=inherit_env, pass_env=pass_env)
     run_timeout = int(os.environ["KEKKAI_TIMEOUT_SEC"]) if os.environ.get("KEKKAI_TIMEOUT_SEC") else None
     try:
         return int(subprocess.run(
@@ -353,19 +429,24 @@ def exec_darwin_seatbelt(workspace: str, cmd: list[str]) -> int:
         shutil.rmtree(private_tmp)
 
 
-def exec_linux_confined(workspace: str, cmd: list[str]) -> int:
+def exec_linux_confined(
+    workspace: str,
+    cmd: list[str],
+    *,
+    net_mode: str = "tcp-deny",
+    inherit_env: bool = False,
+    pass_env: tuple[str, ...] | list[str] = (),
+) -> int:
     workspace_path = _resolve_workspace(workspace)
     # A unique 0700 temp root inside the already-authorized workspace avoids
     # granting writes to shared /tmp just so the launcher can clean up afterward.
     private_tmp = tempfile.mkdtemp(prefix=".opencode-kekkai-tmp-", dir=str(workspace_path))
     run_timeout = int(os.environ["KEKKAI_TIMEOUT_SEC"]) if os.environ.get("KEKKAI_TIMEOUT_SEC") else None
     try:
-        policy = apply_linux_landlock(str(workspace_path), private_tmp)
+        policy = apply_linux_landlock(str(workspace_path), private_tmp, net_mode=net_mode)
+        child_env, env_meta = build_child_env(private_tmp=private_tmp, inherit_env=inherit_env, pass_env=pass_env)
+        policy["environment"] = env_meta
         print("KEKKAI_POLICY " + json.dumps(policy, sort_keys=True), file=sys.stderr, flush=True)
-        child_env = os.environ.copy()
-        child_env["TMPDIR"] = private_tmp
-        child_env["TMP"] = private_tmp
-        child_env["TEMP"] = private_tmp
         return int(subprocess.run(cmd, cwd=str(workspace_path), env=child_env, check=False, timeout=run_timeout).returncode)
     finally:
         # The private directory itself is explicitly writable by the restricted process.
@@ -376,6 +457,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="opencode_kekkai_launcher")
     ap.add_argument("--workspace", default=os.getcwd())
     ap.add_argument("--print-darwin-profile", action="store_true")
+    ap.add_argument("--net-mode", choices=_NET_MODES, default="tcp-deny",
+                    help="Linux Landlock TCP policy (default: tcp-deny)")
+    ap.add_argument("--inherit-env", action="store_true",
+                    help="Opt out of default environment allowlist scrubbing")
+    ap.add_argument("--pass-env", action="append", default=[], metavar="NAME",
+                    help="Explicitly allow an additional environment variable through scrub")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     if args.print_darwin_profile:
@@ -395,9 +482,20 @@ def main() -> int:
     try:
         sys_plat = sys.platform
         if sys_plat.startswith("linux"):
-            return exec_linux_confined(args.workspace, cmd)
+            return exec_linux_confined(
+                args.workspace,
+                cmd,
+                net_mode=args.net_mode,
+                inherit_env=args.inherit_env,
+                pass_env=args.pass_env,
+            )
         if sys_plat == "darwin":
-            return exec_darwin_seatbelt(args.workspace, cmd)
+            return exec_darwin_seatbelt(
+                args.workspace,
+                cmd,
+                inherit_env=args.inherit_env,
+                pass_env=args.pass_env,
+            )
         if sys_plat in ("win32", "cygwin"):
             raise RuntimeError("no supported Windows confinement backend; refusing unconfined execution")
         raise RuntimeError(f"no supported confinement backend for platform {sys_plat!r}; refusing unconfined execution")
