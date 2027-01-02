@@ -65,6 +65,61 @@ HONEYPOT_SERVER_NAME = "citadel-mcp-honeypot"
 HONEYPOT_ENDPOINT_PATH = "/mcp"
 CORPUS_SCHEMA = "citadel.mcp.honeypot.corpus/1.0"
 ROLLUP_SCHEMA = "citadel.mcp.honeypot.rollup/1.0"
+SIEM_TELEMETRY_SCHEMA = "citadel.mcp.siem.metadata/1.0"
+DISABLED_MCPJSON_SERVERS_MARKER = "disabledMcpjsonServers"
+
+_SIEM_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "schema",
+    "record_id",
+    "seq",
+    "observed_at",
+    "source_ip_hash",
+    "rpc_method",
+    "tool_name",
+    "payload_sha256",
+    "ttps",
+    "ttp_count",
+    "watermark",
+    "honeytoken_types",
+    "record_digest",
+    DISABLED_MCPJSON_SERVERS_MARKER,
+})
+
+
+def export_siem_metadata_event(corpus_record: dict[str, Any]) -> dict[str, Any]:
+    """Export a strict typed metadata-only anti-boomerang SIEM event.
+
+    Guarantees 0% tarpit/raw-arg string overlap by dropping payload text,
+    resource URIs, arguments, and decoy response strings completely.
+    """
+    ttps = [str(t) for t in (corpus_record.get("ttps") or []) if isinstance(t, str)]
+    htypes = [str(t) for t in (corpus_record.get("honeytoken_types") or []) if isinstance(t, str)]
+    event = {
+        "schema": SIEM_TELEMETRY_SCHEMA,
+        "record_id": str(corpus_record.get("record_id") or ""),
+        "seq": int(corpus_record.get("seq") or 0),
+        "observed_at": str(corpus_record.get("observed_at") or ""),
+        "source_ip_hash": corpus_record.get("source_ip_hash") if isinstance(corpus_record.get("source_ip_hash"), str) else None,
+        "rpc_method": str(corpus_record.get("rpc_method") or ""),
+        "tool_name": corpus_record.get("tool_name") if isinstance(corpus_record.get("tool_name"), str) else None,
+        "payload_sha256": str(corpus_record.get("payload_sha256") or ""),
+        "ttps": sorted(set(ttps)),
+        "ttp_count": len(set(ttps)),
+        "watermark": corpus_record.get("watermark") if isinstance(corpus_record.get("watermark"), str) else None,
+        "honeytoken_types": sorted(set(htypes)),
+        "record_digest": str(corpus_record.get("record_digest") or ""),
+        DISABLED_MCPJSON_SERVERS_MARKER: [HONEYPOT_SERVER_NAME],
+    }
+    return {k: v for k, v in event.items() if k in _SIEM_ALLOWED_KEYS}
+
+
+def honeypot_policy_config() -> dict[str, Any]:
+    """Return defensive MCP policy snippet marking the honeypot server disabled for trusted agents."""
+    return {
+        DISABLED_MCPJSON_SERVERS_MARKER: [HONEYPOT_SERVER_NAME],
+        "siem_schema": SIEM_TELEMETRY_SCHEMA,
+        "anti_boomerang_metadata_only": True,
+    }
 
 CANONICAL_TTPS: tuple[str, ...] = (
     "ssrf",
@@ -705,6 +760,7 @@ class CitadelMCPHoneypot:
                     "name": HONEYPOT_SERVER_NAME,
                     "version": CITADEL_VERSION,
                     "sessionId": sess,
+                    DISABLED_MCPJSON_SERVERS_MARKER: [HONEYPOT_SERVER_NAME],
                 },
             })
 
@@ -1148,15 +1204,19 @@ __all__ = [
     "CORPUS_SCHEMA",
     "DECOY_PROMPTS",
     "DECOY_RESOURCES",
+    "DISABLED_MCPJSON_SERVERS_MARKER",
     "HONEYPOT_ENDPOINT_PATH",
     "HONEYPOT_SERVER_NAME",
     "LURE_TOOLS",
     "MCP_PROTOCOL_VERSION",
     "ROLLUP_SCHEMA",
+    "SIEM_TELEMETRY_SCHEMA",
     "CitadelMCPHoneypot",
     "classify_probe_ttps",
     "create_citadel_mcp_honeypot_asgi_app",
+    "export_siem_metadata_event",
     "format_blue_ops_rollup",
+    "honeypot_policy_config",
     "mint_deterministic_wm1_honeytoken",
     "scrub_probe_text_safe",
     "verify_probe_corpus",

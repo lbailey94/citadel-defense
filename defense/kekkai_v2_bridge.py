@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -205,6 +207,83 @@ def _engine_supported_versions(engine_bin: Path) -> tuple[str, frozenset[int]]:
     if "valkyrie" in name:
         return engine_bin.name, SUPPORTED_VALKYRIE_TM7B_VERSIONS
     return engine_bin.name, SUPPORTED_MUNINN_TM7B_VERSIONS
+
+
+def mint_egress_token(
+    secret: bytes,
+    *,
+    scope: str,
+    target_sha256: str,
+    ttl_s: float = 30.0,
+    now: float | None = None,
+) -> str:
+    """Mint a stateless HMAC-SHA256 egress capability token (`<1 ms`, zero I/O)."""
+    if not secret or not isinstance(secret, (bytes, bytearray)):
+        raise ValueError("secret must be non-empty bytes")
+    if not scope or not target_sha256:
+        raise ValueError("scope and target_sha256 are required")
+    issued = float(time.time() if now is None else now)
+    exp = issued + float(ttl_s)
+    payload = json.dumps(
+        {"s": scope, "t": target_sha256.lower(), "iat": round(issued, 6), "exp": round(exp, 6)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    body = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    mac = hmac.new(bytes(secret), body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"wmeg1.{body}.{mac}"
+
+
+def verify_egress_token(
+    token: str,
+    secret: bytes,
+    *,
+    expected_scope: str | None = None,
+    expected_target_sha256: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Constant-time stateless HMAC-SHA256 egress gate verifier (`<1 ms`)."""
+    t0 = time.perf_counter()
+    if not isinstance(token, str) or not token.startswith("wmeg1."):
+        return {"allowed": False, "reason": "malformed_token", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {"allowed": False, "reason": "malformed_token", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    _, body, provided_mac = parts
+    expected_mac = hmac.new(bytes(secret), body.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided_mac, expected_mac):
+        return {"allowed": False, "reason": "bad_signature", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    try:
+        padded = body + "=" * (-len(body) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return {"allowed": False, "reason": "bad_payload", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    cur = float(time.time() if now is None else now)
+    if float(claims.get("exp") or 0.0) < cur:
+        return {"allowed": False, "reason": "expired", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    if expected_scope is not None and not hmac.compare_digest(str(claims.get("s") or ""), expected_scope):
+        return {"allowed": False, "reason": "scope_mismatch", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    if expected_target_sha256 is not None and not hmac.compare_digest(
+        str(claims.get("t") or "").lower(), expected_target_sha256.lower()
+    ):
+        return {"allowed": False, "reason": "target_mismatch", "latency_ms": round((time.perf_counter() - t0) * 1000, 4)}
+    return {
+        "allowed": True,
+        "reason": "ok",
+        "scope": claims.get("s"),
+        "target_sha256": claims.get("t"),
+        "exp": claims.get("exp"),
+        "latency_ms": round((time.perf_counter() - t0) * 1000, 4),
+    }
+
+
+def resolve_valkyrie_engine_bin(explicit: Path | str | None = None) -> Path | None:
+    """Explicitly locate the `valkyrie-m4-engine` binary for TM7B v8 scoring."""
+    for spec in (explicit, os.environ.get("WM_KEKKAI_ENGINE_BIN"), "valkyrie-m4-engine"):
+        resolved = _resolve_engine_candidate(spec)
+        if resolved is not None:
+            return resolved
+    return None
 
 
 def resolve_muninn_engine_bin(explicit: Path | str | None = None) -> Path | None:
@@ -524,6 +603,8 @@ class KekkaiM4WatchdogBridge:
         compute_sha256: bool = False,
         prefer_live: bool = True,
         force_stub: bool = False,
+        allow_stub_fallback: bool = True,
+        strict_tm7b: bool = False,
         threshold: float | None = None,
         staging_dir: Path | str | None = None,
         key_path: Path | str | None = None,
@@ -541,6 +622,8 @@ class KekkaiM4WatchdogBridge:
         )
         self.prefer_live = prefer_live and not force_stub
         self.force_stub = force_stub
+        self.strict_tm7b = bool(strict_tm7b)
+        self.allow_stub_fallback = bool(allow_stub_fallback) and not self.strict_tm7b
         self.live_runner = live_runner
         self.staging_dir = Path(staging_dir) if staging_dir is not None else None
         self.key_path = Path(key_path) if key_path is not None else DEFAULT_KEY_PATH
@@ -556,11 +639,17 @@ class KekkaiM4WatchdogBridge:
 
     def _resolve_engine_mode(self) -> tuple[EngineMode, str | None]:
         if self.force_stub or not self.prefer_live:
+            if self.strict_tm7b:
+                raise RuntimeError("strict_tm7b=True forbids deterministic_stub mode")
             return "deterministic_stub", "force_stub enabled"
         if self.live_runner is not None and self.artifact.exists and self.artifact.runtime_compatible:
             return "tm7b_live", None
         if self.artifact.exists and self.artifact.runtime_compatible and self.artifact.engine_bin:
             return "tm7b_live", None
+        if not self.allow_stub_fallback:
+            raise RuntimeError(
+                f"TM7B live scorer required (allow_stub_fallback=False): {self.artifact.compatibility_reason}"
+            )
         return "deterministic_stub", self.artifact.compatibility_reason
 
     def _get_immunizer(self) -> FastPathImmunizer:

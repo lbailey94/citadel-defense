@@ -15,6 +15,7 @@ Lineage: VIOLET Pillar P3 (Fail-Closed) & P5 (Explain-or-Execute).
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -23,12 +24,171 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 STATE_DIR = Path(os.environ.get("VIOLET_STATE_DIR", os.path.expanduser("~/.local/state/whitemagic")))
 RULES_DIR = STATE_DIR / "active-rules"
 KEY_PATH = Path(os.environ.get("VIOLET_KEY_PATH", os.path.expanduser("~/.config/whitemagic/violet/redops.key")))
 CHAIN_PATH = STATE_DIR / "vps-sentinel.chain.jsonl"
+
+ANTIBODY_IR_SCHEMA = "wm.antibody.ir/1.0"
+VALK4_FORMAT_VERSION = "VALK4 v3"
+
+KNOWN_DEFAULT_SEEDS: frozenset[bytes] = frozenset({
+    b"citadel-mcp-honeypot-synthetic-canary-wm1-seed-v1",
+    b"citadel-mcp-honeypot-cpr-corpus-signing-seed-v1",
+    b"default",
+    b"test-seed",
+})
+KNOWN_DEFAULT_SEED_SHA256: frozenset[str] = frozenset(
+    hashlib.sha256(s).hexdigest() for s in KNOWN_DEFAULT_SEEDS
+)
+
+
+def deterministic_rule_id(pattern: str) -> str:
+    """Compute a deterministic SHA-256 rule ID stable across Python processes."""
+    digest = hashlib.sha256(str(pattern).encode("utf-8")).hexdigest()
+    return f"rule_{digest[:12]}"
+
+
+def assert_non_default_seed(seed: bytes | str, *, prod_mode: bool = True) -> str:
+    """Fail-closed seed guard rejecting known default canary/corpus seeds in prod mode."""
+    raw = seed.encode("utf-8") if isinstance(seed, str) else bytes(seed)
+    fp = hashlib.sha256(raw).hexdigest()
+    if prod_mode and (not raw or raw in KNOWN_DEFAULT_SEEDS or fp in KNOWN_DEFAULT_SEED_SHA256):
+        raise ValueError("Default or empty canary/corpus seed rejected in prod_mode (fail-closed)")
+    return fp
+
+
+def compile_antibody_ir(
+    rule: dict,
+    *,
+    verification: dict | None = None,
+    valk4_version: str = VALK4_FORMAT_VERSION,
+) -> dict:
+    """Compile a synthesized rule into typed `wm.antibody.ir/1.0` targeting Caddy, Nonary `-0`, and VALK4 v3."""
+    pattern = str(rule.get("pattern") or "")
+    rule_id = str(rule.get("rule_id") or deterministic_rule_id(pattern))
+    pattern_sha = hashlib.sha256(pattern.encode("utf-8")).hexdigest()
+    caddy_directive = rule.get(
+        "caddy_directive",
+        f"@block_{rule_id} path {pattern}*\nrespond @block_{rule_id} 403\n",
+    )
+    ir = {
+        "schema": ANTIBODY_IR_SCHEMA,
+        "rule_id": rule_id,
+        "pattern": pattern,
+        "pattern_sha256": pattern_sha,
+        "targets": {
+            "caddy": {
+                "matcher": f"@block_{rule_id}",
+                "directive": caddy_directive,
+            },
+            "nonary_veto_row": {
+                "slot": "-0",
+                "action": "VETO",
+                "rule_id": rule_id,
+                "pattern": pattern,
+                "pattern_sha256": pattern_sha,
+            },
+            "valk4": {
+                "format": valk4_version,
+                "antibody_id": f"ab_{pattern_sha[:16]}",
+                "pattern_sha256": pattern_sha,
+            },
+        },
+        "verification": verification,
+    }
+    canonical = json.dumps(ir, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ir["ir_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return ir
+
+
+def verify_maker_checker_bundle(bundle: dict, *, prod_mode: bool = False) -> dict:
+    """Enforce 4-gate `Maker != Checker` promotion invariant and fail-closed seed guard.
+
+    Gates:
+      1. Structure & deterministic SHA-256 `rule_id`
+      2. Replay invariant (`verified_safe=True`, `TP >= 1`, `FP == 0`)
+      3. Distinct Maker and Checker Ed25519 keys (`maker_pubkey != checker_pubkey`) + valid dual signatures
+      4. Shadow canary passed with `false_positives == 0`
+    """
+    errors: list[str] = []
+    if not isinstance(bundle, dict):
+        return {"valid": False, "errors": ["bundle must be a dict"], "gates_passed": 0}
+
+    seed_fp = bundle.get("seed_fingerprint")
+    if prod_mode:
+        if not isinstance(seed_fp, str) or not seed_fp or seed_fp in KNOWN_DEFAULT_SEED_SHA256:
+            errors.append("default_or_missing_seed_rejected_in_prod")
+
+    gates_passed = 0
+    # Gate 1: deterministic rule_id & antibody IR
+    rule = bundle.get("rule")
+    if isinstance(rule, dict) and isinstance(rule.get("pattern"), str):
+        expected_id = deterministic_rule_id(rule["pattern"])
+        if rule.get("rule_id") == expected_id:
+            gates_passed += 1
+        else:
+            errors.append(f"non_deterministic_rule_id:{rule.get('rule_id')}!={expected_id}")
+    else:
+        errors.append("missing_rule_or_pattern")
+
+    # Gate 2: replay invariant
+    ver = bundle.get("verification")
+    if (
+        isinstance(ver, dict)
+        and bool(ver.get("verified_safe"))
+        and int(ver.get("true_positives") or 0) >= 1
+        and int(ver.get("false_positives_count") if ver.get("false_positives_count") is not None else -1) == 0
+    ):
+        gates_passed += 1
+    else:
+        errors.append("replay_invariant_failed")
+
+    # Gate 3: Maker != Checker distinct Ed25519 keys and signatures
+    maker_hex = bundle.get("maker_pubkey")
+    checker_hex = bundle.get("checker_pubkey")
+    maker_sig = bundle.get("maker_signature")
+    checker_sig = bundle.get("checker_signature")
+    if not all(isinstance(x, str) and x for x in (maker_hex, checker_hex, maker_sig, checker_sig)):
+        errors.append("missing_maker_or_checker_credentials")
+    elif maker_hex.lower() == checker_hex.lower():
+        errors.append("self_signed_maker_equals_checker_rejected")
+    else:
+        signable = {
+            "rule": bundle.get("rule"),
+            "verification": bundle.get("verification"),
+            "antibody_ir": bundle.get("antibody_ir"),
+            "shadow_canary": bundle.get("shadow_canary"),
+            "promoted_at": bundle.get("promoted_at"),
+        }
+        payload = json.dumps(signable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        try:
+            mpub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(maker_hex))
+            cpub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(checker_hex))
+            mpub.verify(base64.urlsafe_b64decode(maker_sig + "=="), payload)
+            cpub.verify(base64.urlsafe_b64decode(checker_sig + "=="), payload)
+            gates_passed += 1
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            errors.append(f"dual_signature_invalid:{exc}")
+
+    # Gate 4: shadow canary
+    canary = bundle.get("shadow_canary")
+    if (
+        isinstance(canary, dict)
+        and canary.get("passed") is True
+        and int(canary.get("false_positives") if canary.get("false_positives") is not None else -1) == 0
+    ):
+        gates_passed += 1
+    else:
+        errors.append("shadow_canary_not_passed")
+
+    return {"valid": len(errors) == 0 and gates_passed == 4, "gates_passed": gates_passed, "errors": errors}
 
 
 class FastPathImmunizer:
@@ -56,7 +216,7 @@ class FastPathImmunizer:
             target_path = cleaned
         target_path = target_path.split("?")[0]  # strip query params for base path match
 
-        rule_id = f"rule_{abs(hash(target_path)) % 1000000:06d}"
+        rule_id = deterministic_rule_id(target_path)
         now = datetime.now(timezone.utc).isoformat()
 
         if rule_type == "caddy":
@@ -78,6 +238,7 @@ class FastPathImmunizer:
                 "created_at": now
             }
 
+        definition["antibody_ir"] = compile_antibody_ir(definition)
         return definition
 
     def replay_verify(self, rule: dict, attack_samples: list, clean_traffic_log: list) -> dict:
@@ -133,6 +294,61 @@ class FastPathImmunizer:
             json.dump(bundle, f, indent=2)
 
         # Append to Blue-Ops evidence chain
+        self._record_immunization_evidence(bundle)
+        return out_path
+
+    def sign_and_promote_dual(
+        self,
+        rule: dict,
+        verification: dict,
+        *,
+        checker_priv_key: Ed25519PrivateKey,
+        shadow_canary: dict | None = None,
+        seed: bytes | str | None = None,
+        prod_mode: bool = False,
+        out_dir: Path | None = None,
+    ) -> Path:
+        """4-gate `Maker != Checker` dual-signed promotion with `wm.antibody.ir/1.0` & seed guard."""
+        if not verification.get("verified_safe"):
+            raise ValueError(f"Cannot promote unsafe rule: {verification}")
+
+        seed_fp = assert_non_default_seed(seed if seed is not None else b"", prod_mode=prod_mode) if (prod_mode or seed is not None) else None
+        canary_obj = shadow_canary if shadow_canary is not None else {
+            "passed": False,
+            "false_positives": -1,
+            "reason": "shadow_canary_missing",
+        }
+        antibody_ir = compile_antibody_ir(rule, verification=verification)
+        promoted_at = datetime.now(timezone.utc).isoformat()
+        signable = {
+            "rule": rule,
+            "verification": verification,
+            "antibody_ir": antibody_ir,
+            "shadow_canary": canary_obj,
+            "promoted_at": promoted_at,
+        }
+        payload = json.dumps(signable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        maker_pub = self.priv_key.public_key().public_bytes_raw().hex()
+        checker_pub = checker_priv_key.public_key().public_bytes_raw().hex()
+        if maker_pub.lower() == checker_pub.lower():
+            raise ValueError("Maker != Checker violation: self-signed bundle rejected")
+
+        bundle = {
+            **signable,
+            "maker_pubkey": maker_pub,
+            "maker_signature": base64.urlsafe_b64encode(self.priv_key.sign(payload)).decode("ascii"),
+            "checker_pubkey": checker_pub,
+            "checker_signature": base64.urlsafe_b64encode(checker_priv_key.sign(payload)).decode("ascii"),
+            "seed_fingerprint": seed_fp,
+        }
+        check = verify_maker_checker_bundle(bundle, prod_mode=prod_mode)
+        if not check["valid"]:
+            raise ValueError(f"4-gate Maker != Checker promotion rejected: {check['errors']}")
+
+        target_dir = Path(out_dir) if out_dir is not None else RULES_DIR
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_path = target_dir / f"{rule['rule_id']}.dual.json"
+        out_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
         self._record_immunization_evidence(bundle)
         return out_path
 

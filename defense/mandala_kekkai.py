@@ -14,11 +14,11 @@ Lineage: WhiteMagic Gen3 Gate 13 & VIOLET Ring 5 Confinement.
 """
 
 import base64
-import ctypes
 import json
 import os
-import resource
+import pickle
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -32,6 +32,9 @@ SLOTS_BASE = Path("/tmp/whitemagic/kekkai/slots")
 QUARANTINE_BASE = Path("/tmp/whitemagic/quarantine")
 KEY_PATH = Path(os.path.expanduser("~/.config/whitemagic/violet/redops.key"))
 CHAIN_PATH = STATE_DIR / "vps-sentinel.chain.jsonl"
+WM_SANDBOX_BIN = os.environ.get("WM_SANDBOX_BIN", "wm-sandbox")
+MIN_LANDLOCK_ABI = 8
+MAX_ALLOWED_LEAKED_FD = 2
 
 # OpenCode-Class Credential Airlock Invariants:
 # Ambient secret environment variables and host credential stores are scrubbed/excluded
@@ -66,39 +69,157 @@ SENSITIVE_FS_SUFFIXES = (
     "/.local/share/opencode",
 )
 
-libc = ctypes.CDLL(None)
-PR_SET_NO_NEW_PRIVS = 38
-LANDLOCK_RULE_PATH_BENEATH = 1
 
-# Syscall numbers for x86_64
-SYS_LANDLOCK_CREATE_RULESET = 444
-SYS_LANDLOCK_ADD_RULE = 445
-SYS_LANDLOCK_RESTRICT_SELF = 446
+def probe_wm_sandbox(
+    wm_sandbox_bin: str = WM_SANDBOX_BIN,
+    *,
+    min_abi: int = MIN_LANDLOCK_ABI,
+    timeout_s: float = 5.0,
+) -> dict:
+    """Fail-closed probe of exec-time Rust `wm-sandbox` capabilities.
 
-# Landlock Access Rights
-ACCESS_FS_READ = (1 << 0) | (1 << 2) | (1 << 3)  # Execute, ReadFile, ReadDir
-ACCESS_FS_WRITE = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7)  # WriteFile, RemoveDir, RemoveFile, MakeChar, MakeDir
-ACCESS_NET_CONNECT = (1 << 0)
-ACCESS_NET_BIND = (1 << 1)
+    Rejects missing binary, non-zero exit, unsupported Landlock, or ABI < min_abi.
+    Never silently downgrades to BestEffort.
+    """
+    resolved = shutil.which(wm_sandbox_bin) or (
+        wm_sandbox_bin if Path(wm_sandbox_bin).is_file() and os.access(wm_sandbox_bin, os.X_OK) else None
+    )
+    if not resolved:
+        raise RuntimeError(f"wm-sandbox binary not found (fail-closed, no BestEffort downgrade): {wm_sandbox_bin}")
+    try:
+        proc = subprocess.run(
+            [resolved, "--probe"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            close_fds=True,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"wm-sandbox --probe failed (fail-closed): {exc}") from exc
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"wm-sandbox --probe exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}")
+
+    try:
+        info = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"wm-sandbox --probe returned invalid JSON: {exc}") from exc
+
+    abi = int(info.get("kernel_landlock_abi") or 0)
+    if not info.get("landlock_supported"):
+        raise RuntimeError("wm-sandbox reports landlock_supported=false (fail-closed, no BestEffort downgrade)")
+    if abi < min_abi:
+        raise RuntimeError(
+            f"wm-sandbox Landlock ABI {abi} below required floor ABI {min_abi} (fail-closed, no BestEffort downgrade)"
+        )
+    info["resolved_bin"] = resolved
+    info["best_effort_downgrade"] = False
+    return info
 
 
-class LandlockRulesetAttr(ctypes.Structure):
-    _fields_ = [
-        ("handled_access_fs", ctypes.c_uint64),
-        ("handled_access_net", ctypes.c_uint64),
-    ]
+def build_wm_sandbox_cmd(
+    cmd: list[str],
+    *,
+    ro_paths: list[str],
+    rw_paths: list[str],
+    wm_sandbox_bin: str = WM_SANDBOX_BIN,
+    allow_net: bool = False,
+    max_memory_mb: int = 256,
+    max_pids: int = 64,
+) -> list[str]:
+    """Build single-threaded exec-time `wm-sandbox` CLI invocation."""
+    args = [wm_sandbox_bin]
+    if ro_paths:
+        args.extend(["--ro", ":".join(ro_paths)])
+    if rw_paths:
+        args.extend(["--rw", ":".join(rw_paths)])
+    if allow_net:
+        args.append("--net")
+    if max_memory_mb > 0:
+        args.extend(["--mem", f"{int(max_memory_mb)}M"])
+    if max_pids > 0:
+        args.extend(["--pids", str(int(max_pids))])
+    args.append("--")
+    args.extend(cmd)
+    return args
 
 
-class LandlockPathBeneathAttr(ctypes.Structure):
-    _fields_ = [
-        ("allowed_access", ctypes.c_uint64),
-        ("parent_fd", ctypes.c_int32),
-    ]
+def _scrub_child_env(
+    *,
+    airlock_env: bool = True,
+    inject_canary_env: dict | None = None,
+) -> tuple[dict[str, str], int]:
+    """Construct scrubbed child environment dict without mutating parent process env."""
+    env = dict(os.environ)
+    scrubbed = 0
+    if airlock_env:
+        for env_k in list(env.keys()):
+            upper_k = env_k.upper()
+            if any(marker in upper_k for marker in SENSITIVE_ENV_MARKERS):
+                env.pop(env_k, None)
+                scrubbed += 1
+    if inject_canary_env:
+        for ck, cv in inject_canary_env.items():
+            env[str(ck)] = str(cv)
+    return env, scrubbed
+
+
+_EXEC_CHILD_HARNESS = r"""
+import json, os, pickle, sys
+from pathlib import Path
+
+def _list_open_fds():
+    fds = []
+    try:
+        for entry in os.listdir("/proc/self/fd"):
+            if entry.isdigit():
+                fd = int(entry)
+                if fd > 2:
+                    try:
+                        if os.readlink(f"/proc/self/fd/{fd}").endswith("/fd"):
+                            continue
+                    except OSError:
+                        pass
+                    fds.append(fd)
+    except OSError:
+        pass
+    return sorted(fds)
+
+def main():
+    slot_dir = sys.argv[1]
+    payload_path = Path(sys.argv[2])
+    result_path = Path(sys.argv[3])
+    # Snapshot inherited FDs before opening payload/result files.
+    leaked_fds = [fd for fd in _list_open_fds() if fd > 2]
+    # Remove the directory fd opened temporarily by os.listdir if any wasn't closed (already closed).
+    try:
+        fn = pickle.loads(payload_path.read_bytes())
+        out = fn(slot_dir)
+        res = {"success": True, "output": out, "phase": "Kai", "leaked_fds": leaked_fds}
+        rc = 0
+    except Exception as exc:
+        res = {"success": False, "error": str(exc), "phase": "Metsu", "leaked_fds": leaked_fds}
+        rc = 1
+    result_path.write_text(json.dumps(res, default=str), encoding="utf-8")
+    sys.exit(rc)
+
+if __name__ == "__main__":
+    main()
+"""
 
 
 class MandalaKekkai:
-    def __init__(self, key_path: Path = KEY_PATH):
+    def __init__(
+        self,
+        key_path: Path = KEY_PATH,
+        *,
+        wm_sandbox_bin: str = WM_SANDBOX_BIN,
+        min_landlock_abi: int = MIN_LANDLOCK_ABI,
+    ):
         self.key_path = key_path
+        self.wm_sandbox_bin = wm_sandbox_bin
+        self.min_landlock_abi = min_landlock_abi
         SLOTS_BASE.mkdir(parents=True, exist_ok=True)
         QUARANTINE_BASE.mkdir(parents=True, exist_ok=True)
         self.priv_key = self._load_privkey()
@@ -120,26 +241,41 @@ class MandalaKekkai:
 
     def run_confined(
         self,
-        target_fn,
+        target_fn=None,
         task_name: str = "generic_task",
-        read_paths: list = None,
+        read_paths: list | None = None,
         max_memory_mb: int = 256,
         max_cpu_s: int = 5,
         airlock_env: bool = True,
         inject_canary_env: dict | None = None,
+        command: list[str] | None = None,
+        allow_net: bool = False,
+        max_pids: int = 64,
     ) -> dict:
-        """Execute target_fn inside the 5-phase Kekkai barrier in a child process."""
-        raw_read_paths = read_paths or ["/usr", "/lib", "/lib64", "/bin", "/etc/ssl"]
+        """Execute target_fn or command inside exec-time Rust `wm-sandbox` (Landlock ABI 8).
+
+        Multithreaded Python `os.fork()` Landlock execution is retired; this method
+        strictly execs `wm-sandbox` with `close_fds=True` and fails closed on missing
+        binary or ABI < `min_landlock_abi` (zero silent BestEffort downgrade).
+        """
+        if target_fn is None and not command:
+            raise ValueError("run_confined requires either target_fn or command")
+
+        raw_read_paths = read_paths or ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ssl", "/proc"]
         safe_read_paths = [
             str(Path(p).resolve())
             for p in raw_read_paths
             if Path(p).exists()
             and not any(s in str(Path(p).resolve()) for s in SENSITIVE_FS_SUFFIXES)
         ]
-        slot_id = f"slot_{int(time.time()*1000)}_{secrets_hex(4)}"
-        slot_dir = SLOTS_BASE / slot_id
+        # Ensure Python runtime prefix is readable when executing target_fn.
+        py_prefix = str(Path(sys.executable).resolve().parent.parent)
+        if py_prefix not in safe_read_paths and Path(py_prefix).exists():
+            safe_read_paths.append(py_prefix)
 
         # Phase 1: Hōi (Direction)
+        slot_id = f"slot_{int(time.time()*1000)}_{secrets_hex(4)}"
+        slot_dir = SLOTS_BASE / slot_id
         slot_dir.mkdir(parents=True, exist_ok=True)
         canonical_slot = slot_dir.resolve()
 
@@ -149,129 +285,126 @@ class MandalaKekkai:
             "task_name": task_name,
             "workspace_root": str(canonical_slot),
             "read_paths": safe_read_paths,
-            "network_allowed": False,
+            "network_allowed": bool(allow_net),
             "airlock_env": airlock_env,
-            "limits": {"max_memory_mb": max_memory_mb, "max_cpu_s": max_cpu_s},
-            "formulated_at": datetime.now(timezone.utc).isoformat()
+            "sandbox_engine": "wm-sandbox",
+            "min_landlock_abi": self.min_landlock_abi,
+            "best_effort_downgrade": False,
+            "limits": {"max_memory_mb": max_memory_mb, "max_cpu_s": max_cpu_s, "max_pids": max_pids},
+            "formulated_at": datetime.now(timezone.utc).isoformat(),
         }
         claim_bytes = json.dumps(claim, sort_keys=True).encode("utf-8")
         sig = self.priv_key.sign(claim_bytes)
         claim["signature"] = base64.urlsafe_b64encode(sig).decode("ascii")
 
-        # Pipe for result communication
-        r_fd, w_fd = os.pipe()
+        # Phase 3: Ketsu (Fail-closed wm-sandbox probe + exec-time confinement)
+        probe = probe_wm_sandbox(self.wm_sandbox_bin, min_abi=self.min_landlock_abi)
+        child_env, scrubbed_count = _scrub_child_env(
+            airlock_env=airlock_env,
+            inject_canary_env=inject_canary_env,
+        )
 
-        sys.stdout.flush()
-        sys.stderr.flush()
-        t0 = time.time()
-        pid = os.fork()
+        payload_path = canonical_slot / "_kekkai_target.pkl"
+        result_path = canonical_slot / "_kekkai_result.json"
 
-        if pid == 0:
-            # CHILD PROCESS: Phase 3 (Ketsu - Binding)
-            os.close(r_fd)
-            child_res = {"success": False, "error": None, "phase": "Ketsu"}
-            try:
-                # 1. Apply POSIX Resource Limits (RLIMIT_AS, RLIMIT_CPU)
-                mem_bytes = max_memory_mb * 1024 * 1024
-                resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-                resource.setrlimit(resource.RLIMIT_CPU, (max_cpu_s, max_cpu_s + 2))
-
-                # 2. Materialize Landlock LSM Ruleset
-                attr = LandlockRulesetAttr()
-                attr.handled_access_fs = ACCESS_FS_READ | ACCESS_FS_WRITE
-                attr.handled_access_net = ACCESS_NET_CONNECT | ACCESS_NET_BIND  # Zero-port lockdown
-
-                ruleset_fd = libc.syscall(SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0)
-                if ruleset_fd < 0:
-                    raise OSError("landlock_create_ruleset failed")
-
-                # Add Read-Only rules
-                for rp in claim["read_paths"]:
-                    try:
-                        fd = os.open(rp, os.O_PATH | os.O_CLOEXEC)
-                        path_attr = LandlockPathBeneathAttr()
-                        path_attr.allowed_access = ACCESS_FS_READ
-                        path_attr.parent_fd = fd
-                        libc.syscall(SYS_LANDLOCK_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(path_attr), 0)
-                        os.close(fd)
-                    except Exception:
-                        pass
-
-                # Add Read-Write rule for the ephemeral slot only
-                slot_fd = os.open(str(canonical_slot), os.O_PATH | os.O_CLOEXEC)
-                path_attr_slot = LandlockPathBeneathAttr()
-                path_attr_slot.allowed_access = ACCESS_FS_READ | ACCESS_FS_WRITE
-                path_attr_slot.parent_fd = slot_fd
-                libc.syscall(SYS_LANDLOCK_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(path_attr_slot), 0)
-                os.close(slot_fd)
-
-                # 3. OpenCode-Class Environment Airlock: scrub ambient secrets & inject canary decoys
-                scrubbed_keys = []
-                if airlock_env:
-                    for env_k in list(os.environ.keys()):
-                        upper_k = env_k.upper()
-                        if any(marker in upper_k for marker in SENSITIVE_ENV_MARKERS):
-                            os.environ.pop(env_k, None)
-                            scrubbed_keys.append(env_k)
-                if inject_canary_env:
-                    for ck, cv in inject_canary_env.items():
-                        os.environ[str(ck)] = str(cv)
-
-                # 4. Restrict Process (Irreversible Monotonic Boundary)
-                libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-                if libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0) != 0:
-                    raise OSError("landlock_restrict_self failed")
-                os.close(ruleset_fd)
-
-                # Execute inside the Kekkai
-                exec_out = target_fn(str(canonical_slot))
-                child_res = {
-                    "success": True,
-                    "output": exec_out,
-                    "phase": "Kai",
-                    "scrubbed_env_count": len(scrubbed_keys),
-                }
-
-            except Exception as e:
-                child_res = {"success": False, "error": str(e), "phase": "Metsu"}
-
-            with os.fdopen(w_fd, "w") as out:
-                json.dump(child_res, out)
-                out.flush()
-            os._exit(0 if child_res["success"] else 1)
-
+        if command is not None:
+            inner_cmd = list(command)
         else:
-            # PARENT PROCESS: Coordinates Kai vs Metsu
-            os.close(w_fd)
-            _, status = os.waitpid(pid, 0)
-            elapsed = time.time() - t0
-            exit_code = os.waitstatus_to_exitcode(status)
+            payload_path.write_bytes(pickle.dumps(target_fn))
+            inner_cmd = [
+                sys.executable,
+                "-c",
+                _EXEC_CHILD_HARNESS,
+                str(canonical_slot),
+                str(payload_path),
+                str(result_path),
+            ]
 
+        sandbox_cmd = build_wm_sandbox_cmd(
+            inner_cmd,
+            ro_paths=safe_read_paths,
+            rw_paths=[str(canonical_slot)],
+            wm_sandbox_bin=probe["resolved_bin"],
+            allow_net=allow_net,
+            max_memory_mb=max_memory_mb,
+            max_pids=max_pids,
+        )
+
+        t0 = time.time()
+        try:
+            proc = subprocess.run(
+                sandbox_cmd,
+                cwd=str(canonical_slot),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=max_cpu_s + 5,
+                close_fds=True,
+                check=False,
+            )
+            exit_code = proc.returncode
+            stderr_tail = (proc.stderr or "").strip()[:400]
+            stdout_tail = (proc.stdout or "").strip()[:400]
+        except subprocess.TimeoutExpired:
+            exit_code = -1
+            stderr_tail = f"timeout after {max_cpu_s + 5}s"
+            stdout_tail = ""
+        elapsed = time.time() - t0
+
+        if command is not None:
+            res = {
+                "success": exit_code == 0,
+                "output": stdout_tail if exit_code == 0 else None,
+                "error": None if exit_code == 0 else (stderr_tail or f"exit code {exit_code}"),
+                "phase": "Kai" if exit_code == 0 else "Metsu",
+                "leaked_fds": [],
+            }
+        elif result_path.is_file():
             try:
-                with os.fdopen(r_fd, "r") as inp:
-                    res = json.load(inp)
-            except Exception:
-                res = {"success": False, "error": f"Child terminated abruptly (exit code {exit_code})", "phase": "Metsu"}
+                res = json.loads(result_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                res = {"success": False, "error": f"malformed child result: {exc}", "phase": "Metsu", "leaked_fds": []}
+        else:
+            res = {
+                "success": False,
+                "error": stderr_tail or f"wm-sandbox child terminated abruptly (exit code {exit_code})",
+                "phase": "Metsu",
+                "leaked_fds": [],
+            }
 
-            if res.get("phase") == "Kai" and exit_code == 0:
-                # Phase 4: Kai (Orderly Dissipation)
-                shutil.rmtree(slot_dir, ignore_errors=True)
-                res["receipt"] = {
-                    "kekkai_phase": "Kai",
-                    "slot_id": slot_id,
-                    "task": task_name,
-                    "latency_us": round(elapsed * 1_000_000, 2),
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-            else:
-                # Phase 5: Metsu (Annihilation, Quarantine & Cross-Ring Feedback)
-                q_dest = QUARANTINE_BASE / slot_id
-                shutil.move(slot_dir, q_dest)
-                res["phase"] = "Metsu"
-                res["quarantine_path"] = str(q_dest)
-                self._trigger_metsu_cross_ring_feedback(slot_id, task_name, res.get("error", "boundary_violation"))
+        res["scrubbed_env_count"] = scrubbed_count
+        res["sandbox_engine"] = "wm-sandbox"
+        res["landlock_abi"] = int(probe.get("kernel_landlock_abi") or 0)
+        res["best_effort_downgrade"] = False
+        leaked_fds = res.get("leaked_fds") or []
+        if leaked_fds:
+            res["success"] = False
+            res["phase"] = "Metsu"
+            res["error"] = f"FD leak detected (> {MAX_ALLOWED_LEAKED_FD}): {leaked_fds}"
 
-            return res
+        if res.get("phase") == "Kai" and exit_code == 0 and res.get("success"):
+            # Phase 4: Kai (Orderly Dissipation)
+            shutil.rmtree(slot_dir, ignore_errors=True)
+            res["receipt"] = {
+                "kekkai_phase": "Kai",
+                "slot_id": slot_id,
+                "task": task_name,
+                "sandbox_engine": "wm-sandbox",
+                "landlock_abi": res["landlock_abi"],
+                "leaked_fds": [],
+                "best_effort_downgrade": False,
+                "latency_us": round(elapsed * 1_000_000, 2),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        else:
+            # Phase 5: Metsu (Annihilation, Quarantine & Cross-Ring Feedback)
+            q_dest = QUARANTINE_BASE / slot_id
+            shutil.move(slot_dir, q_dest)
+            res["phase"] = "Metsu"
+            res["quarantine_path"] = str(q_dest)
+            self._trigger_metsu_cross_ring_feedback(slot_id, task_name, res.get("error", "boundary_violation"))
+
+        return res
 
     def _trigger_metsu_cross_ring_feedback(self, slot_id: str, task_name: str, error_msg: str):
         """Cross-Ring Feedback: Inner Metsu failure synthesizes outer perimeter rules."""

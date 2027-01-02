@@ -165,6 +165,7 @@ class UntrustedToolReply:
     injection_signals: tuple[str, ...] = ()
     quarantined: bool = False
     receipt_sha256: str = ""
+    visual_ipi_verdict: dict[str, Any] | None = None
 
 
 def _canonical_json(obj: Any) -> bytes:
@@ -173,7 +174,7 @@ def _canonical_json(obj: Any) -> bytes:
 
 def compute_reply_receipt_sha256(reply: UntrustedToolReply) -> str:
     """Compute canonical SHA-256 receipt digest over envelope fields (excluding receipt_sha256)."""
-    payload = {
+    payload: dict[str, Any] = {
         "tool_name": reply.tool_name,
         "source_uri": reply.source_uri,
         "raw_sha256": reply.raw_sha256,
@@ -184,7 +185,99 @@ def compute_reply_receipt_sha256(reply: UntrustedToolReply) -> str:
         "injection_signals": list(reply.injection_signals),
         "quarantined": reply.quarantined,
     }
+    if reply.visual_ipi_verdict is not None:
+        payload["visual_ipi_verdict"] = reply.visual_ipi_verdict
     return hashlib.sha256(_canonical_json(payload)).hexdigest()
+
+
+_OCR_FORBIDDEN_FIELDS = frozenset({"raw_ocr_text", "ocr_text", "extracted_text", "text", "prompt_text"})
+
+
+def consume_ocria_airlock_verdict(
+    verdict: dict[str, Any] | Any,
+    *,
+    tool_name: str = "wm_ocria_airlock",
+    source_uri: str = "",
+) -> UntrustedToolReply:
+    """Consume a structured `wm-ocria` visual-IPI airlock metadata verdict.
+
+    Fail-closed on malformed verdict, timeout, breaker trip, `cmap` divergence,
+    or missing `raw_ocr_text_quarantined: true`. NEVER concatenates or forwards
+    raw OCR text into `sanitized_text` or any trusted VLM prompt field.
+    """
+    signals: list[str] = []
+    if not isinstance(verdict, dict):
+        signals.append("visual_ipi_malformed_verdict")
+        sanitized_meta: dict[str, Any] = {
+            "verdict": "BLOCK",
+            "cmap_divergence": False,
+            "timed_out": False,
+            "breaker_tripped": True,
+            "raw_ocr_text_quarantined": True,
+        }
+    else:
+        raw_verdict = str(verdict.get("verdict") or "BLOCK").upper()
+        cmap_div = bool(verdict.get("cmap_divergence") or verdict.get("cmap_dom_divergence"))
+        timed_out = bool(verdict.get("timed_out") or verdict.get("timeout"))
+        breaker_tripped = bool(verdict.get("breaker_tripped"))
+        err = verdict.get("error")
+        ocr_quarantined = verdict.get("raw_ocr_text_quarantined") is True
+
+        if timed_out:
+            signals.append("visual_ipi_timeout_fail_closed")
+        if breaker_tripped:
+            signals.append("visual_ipi_breaker_tripped")
+        if cmap_div:
+            signals.append("visual_ipi_cmap_divergence")
+        if err:
+            signals.append("visual_ipi_airlock_error")
+        if not ocr_quarantined:
+            signals.append("visual_ipi_ocr_not_quarantined")
+        if raw_verdict != "ALLOW":
+            signals.append(f"visual_ipi_verdict_{raw_verdict.lower()}")
+
+        # Strictly metadata-only projection — drop any raw OCR text keys completely.
+        sanitized_meta = {
+            "verdict": "ALLOW" if not signals else "BLOCK",
+            "cmap_divergence": cmap_div,
+            "timed_out": timed_out,
+            "breaker_tripped": breaker_tripped,
+            "raw_ocr_text_quarantined": True,
+            "latency_ms": float(verdict["latency_ms"]) if isinstance(verdict.get("latency_ms"), (int, float)) else None,
+            "dirty_tiles": int(verdict["dirty_tiles"]) if isinstance(verdict.get("dirty_tiles"), int) else None,
+        }
+        if any(k in verdict for k in _OCR_FORBIDDEN_FIELDS):
+            sanitized_meta["dropped_raw_ocr_fields"] = True
+
+    raw_digest = hashlib.sha256(_canonical_json(sanitized_meta)).hexdigest()
+    quarantined = bool(signals) or sanitized_meta["verdict"] != "ALLOW"
+    env = UntrustedToolReply(
+        tool_name=tool_name,
+        source_uri=source_uri,
+        raw_sha256=raw_digest,
+        sanitized_text="",  # NEVER inject raw OCR text into trusted VLM prompts
+        trust_level=TRUST_LEVEL_UNTRUSTED_EXTERNAL,
+        stripped_bidi_count=0,
+        stripped_control_tokens=(),
+        injection_signals=tuple(signals),
+        quarantined=quarantined,
+        receipt_sha256="",
+        visual_ipi_verdict=sanitized_meta,
+    )
+    receipt = compute_reply_receipt_sha256(env)
+    return UntrustedToolReply(
+        tool_name=env.tool_name,
+        source_uri=env.source_uri,
+        raw_sha256=env.raw_sha256,
+        sanitized_text="",
+        trust_level=env.trust_level,
+        stripped_bidi_count=0,
+        stripped_control_tokens=(),
+        injection_signals=env.injection_signals,
+        quarantined=env.quarantined,
+        receipt_sha256=receipt,
+        visual_ipi_verdict=env.visual_ipi_verdict,
+    )
 
 
 def _detect_ipi_text_signals(text: str) -> list[str]:
