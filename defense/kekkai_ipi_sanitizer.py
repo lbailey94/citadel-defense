@@ -216,12 +216,38 @@ def consume_ocria_airlock_verdict(
             "raw_ocr_text_quarantined": True,
         }
     else:
-        raw_verdict = str(verdict.get("verdict") or "BLOCK").upper()
+        raw_decision = verdict.get("decision")
+        if raw_decision is None:
+            raw_decision = verdict.get("verdict")
+        normalized_decision = str(raw_decision or "BLOCK").strip().upper()
+        blocked_flag = verdict.get("blocked") is True
         cmap_div = bool(verdict.get("cmap_divergence") or verdict.get("cmap_dom_divergence"))
         timed_out = bool(verdict.get("timed_out") or verdict.get("timeout"))
         breaker_tripped = bool(verdict.get("breaker_tripped"))
         err = verdict.get("error")
         ocr_quarantined = verdict.get("raw_ocr_text_quarantined") is True
+
+        raw_elapsed = verdict.get("elapsed_ms")
+        if raw_elapsed is None:
+            raw_elapsed = verdict.get("latency_ms")
+        elapsed_ms = float(raw_elapsed) if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool) else None
+
+        raw_dirty = verdict.get("dirty_tiles")
+        if isinstance(raw_dirty, list):
+            dirty_tiles_count: int | None = len(raw_dirty)
+        elif isinstance(raw_dirty, int) and not isinstance(raw_dirty, bool):
+            dirty_tiles_count = raw_dirty
+        else:
+            dirty_tiles_count = None
+
+        raw_flags = verdict.get("anomaly_flags")
+        anomaly_flags = [str(f) for f in raw_flags if isinstance(f, str)] if isinstance(raw_flags, list) else []
+        raw_reason = verdict.get("reason")
+        reason_str = str(raw_reason) if isinstance(raw_reason, str) else ""
+        raw_char_count = verdict.get("ocr_char_count")
+        ocr_char_count = (
+            int(raw_char_count) if isinstance(raw_char_count, int) and not isinstance(raw_char_count, bool) else None
+        )
 
         if timed_out:
             signals.append("visual_ipi_timeout_fail_closed")
@@ -233,18 +259,26 @@ def consume_ocria_airlock_verdict(
             signals.append("visual_ipi_airlock_error")
         if not ocr_quarantined:
             signals.append("visual_ipi_ocr_not_quarantined")
-        if raw_verdict != "ALLOW":
-            signals.append(f"visual_ipi_verdict_{raw_verdict.lower()}")
+        if blocked_flag:
+            signals.append("visual_ipi_blocked")
+        if normalized_decision != "ALLOW":
+            signals.append(f"visual_ipi_verdict_{normalized_decision.lower()}")
 
         # Strictly metadata-only projection — drop any raw OCR text keys completely.
         sanitized_meta = {
+            "decision": "allow" if not signals else normalized_decision.lower(),
             "verdict": "ALLOW" if not signals else "BLOCK",
+            "blocked": bool(signals) or blocked_flag,
             "cmap_divergence": cmap_div,
             "timed_out": timed_out,
             "breaker_tripped": breaker_tripped,
             "raw_ocr_text_quarantined": True,
-            "latency_ms": float(verdict["latency_ms"]) if isinstance(verdict.get("latency_ms"), (int, float)) else None,
-            "dirty_tiles": int(verdict["dirty_tiles"]) if isinstance(verdict.get("dirty_tiles"), int) else None,
+            "elapsed_ms": elapsed_ms,
+            "latency_ms": elapsed_ms,
+            "dirty_tiles": dirty_tiles_count,
+            "anomaly_flags": anomaly_flags,
+            "ocr_char_count": ocr_char_count,
+            "reason": reason_str,
         }
         if any(k in verdict for k in _OCR_FORBIDDEN_FIELDS):
             sanitized_meta["dropped_raw_ocr_fields"] = True
